@@ -1,0 +1,15 @@
+connections.txt
+*.zip
+*.png
+data/
+.venv/
+outputs/
+so101-pick-place/
+SO-101/
+__pycache__/
+*.gif
+*.json
+sim/scene
+sim/robot
+*.glb
+sim/archive/
