@@ -70,6 +70,9 @@ options:
 | `--resume` / `--overwrite` | — | required when `--root` is non-empty (generator refuses otherwise); `--overwrite` deletes the root |
 | `--adapter` | off | store state/action in course adapter units instead of radians — **leave off** unless you deploy through the adapter; eval has a matching `--adapter` flag |
 | `--control-hz`, `--image-width/height` | 10, 480×360 | baked into the dataset; changing them breaks `--resume` compatibility |
+| `--cube-color` / `--cube2-color` / `--target-color` | `42,96,171` / `69,129,214` / `202,50,60` | base colours for cube 1 (darker blue, as measured), cube 2 (lighter blue), target (ints 0–255) |
+| `--color-hue-deg` / `--color-sat-jitter` / `--color-val-jitter` | `10` / `0.20` / `0.25` | per-episode HSV jitter around the base colours (see §1.1.1) |
+| `--fixed-colors` | off | disable jitter: every episode uses the base colours exactly |
 
 Rendering is CPU llvmpipe (~0.25 s/frame/camera), so collection takes
 minutes per episode single-process; `--workers` parallelizes it. Only
@@ -80,6 +83,53 @@ replays, §4.3).
 
 **How many episodes?** 10 is a smoke test only. Aim for ≥50; the current
 dataset has 100.
+
+#### 1.1.1 Colour randomization (cubes + target)
+
+Each episode the cube/target geom colours (`model.geom_rgba`, set at runtime —
+the XML is untouched) are sampled in **HSV** around the measured real colours.
+The two real cubes are **different blues**: cube 1 (bottom of stack, first in
+`--cubes`) is the darker `rgb(42,96,171)` you measured, cube 2 the slightly
+lighter `rgb(69,129,214)` (derived from cube 1 in HSV: same hue, value ×1.25,
+saturation ×0.90 — override with `--cube2-color` once you measure it), target
+`rgb(202,50,60)`. Both cubes share **one** episode jitter draw (hue ±10°,
+saturation ×U(0.8, 1.2), value ×U(0.75, 1.25) — common lighting), so cube 2 stays
+lighter than cube 1 in every episode, plus a small independent per-cube jitter
+(±3°, ±8%/±8%) so they are never pixel-identical. Jittering in HSV
+(not per-channel RGB) keeps blue recognizably blue and red recognizably red
+while covering dye, lighting, and exposure differences between sim and the
+real camera — the policy must locate cubes/target by hue family, not by one
+exact pixel colour. Sampled colours are logged per attempt
+(`cube_rgb=[...] target_rgb=(...)`), recorded per episode in
+`<root>/stack_dataset_provenance.json` (`colors`) and in each trajectory
+JSON's meta (`cubes_rgb255`/`target_rgb255`, honoured by
+`generate_stack_trajectory.py --replay`). Colour RNG derives from the task
+seed independently of placements, so changing jitter never shifts the
+placement sequence for a given `--seed`.
+
+```bash
+# defaults (real-centred jitter) — just run as before
+python sim/generate_stack_dataset.py --root /mnt/e/lerobot/stack_task \
+    --num-episodes 50 --seed 0 --overwrite
+
+# fixed real colours every episode
+... --fixed-colors
+
+# wider/narrower variation, or different centres (cube2 = lighter blue)
+... --color-hue-deg 20 --color-val-jitter 0.4
+... --cube-color 20,80,180 --cube2-color 40,110,210 --target-color 180,40,40 --fixed-colors
+
+# reproduce the legacy pure scene colours exactly
+... --cube-color 0,0,255 --cube2-color 0,0,255 --target-color 255,0,0 --fixed-colors
+```
+
+Note: the existing 100-episode dataset at `/mnt/e/lerobot/stack_task` was
+generated with the legacy fixed pure blue/red, so it has **no colour
+variation**. Regenerate (`--overwrite`) for a fully randomized dataset, or
+`--resume` with a new `--seed` to append randomized episodes (old episodes
+stay fixed-colour; per-episode `colors` in the provenance tells them apart).
+Eval mirrors this: colours default to the fixed real bases; add
+`--randomize-colors` for per-episode jittered eval (§3).
 
 ### 1.2 Verify before training
 
@@ -255,6 +305,8 @@ cube placed, second missed) is visible.
 | `--seed` | 900000 | held-out placement seed base; **use the same seed set for every checkpoint you compare** |
 | `--max-steps` | 600 | 60 s cap at 10 Hz (expert episodes ≈46 s) |
 | `--n-action-steps` | checkpoint value (50) | execute fewer chunk steps before replanning; try `10` if grasps look imprecise (tighter closed loop, slower inference) |
+| `--cube-color` / `--cube2-color` / `--target-color` | `42,96,171` / `69,129,214` / `202,50,60` | fixed cube 1 (darker) / cube 2 (lighter) / target colours (the real measured colours by default); override to match a differently-coloured real setup |
+| `--randomize-colors` (+ `--color-hue-deg/-sat-jitter/-val-jitter`) | off (fixed) | sample per-episode HSV-jittered colours (same distribution as generation) for a colour-robustness eval; sampled colours are recorded per episode in the results JSON |
 | `--adapter` | off | only if the dataset was generated with `--adapter` |
 | `--results-json` | — | summary + per-episode detail (success, offsets in mm, steps) |
 
@@ -329,6 +381,7 @@ python sim/generate_stack_trajectory.py \
 | `'repo_id' argument missing` at train start | Add `--policy.repo_id=... --policy.push_to_hub=false` (launcher already does) |
 | CUDA OOM | `BATCH_SIZE=4` (or 2 with `UNFREEZE_VISION=1`); steps recompute automatically |
 | Policy acts in wrong units / ignores sim | Train/eval units mismatch — check `units:` from the checker; use eval `--adapter` iff dataset was generated with `--adapter` |
+| Policy trained in sim misses cubes/target on the real robot | Colour gap: the legacy dataset is fixed pure blue/red with no variation — regenerate/append with the default real-centred colour jitter (§1.1.1) and eval at the fixed real colours (`--cube-color/--cube2-color/--target-color`), or use eval `--randomize-colors` to measure colour robustness in sim first |
 | Grasps imprecise but approach correct | Try eval `--n-action-steps 10`; if still poor, more training data/epochs before more tuning (§2.3, §1.1) |
 | Eval success 0% with sane-looking motion | Wrong `--task` string or swapped cameras; task must match training exactly (§1.2) |
 

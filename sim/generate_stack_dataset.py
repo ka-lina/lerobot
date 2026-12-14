@@ -21,6 +21,23 @@ Units: raw URDF radians by default.  ``--adapter`` instead applies the
 course adapter (``configs/default.json``: ``state' = state*scale+offset``) so
 the data matches the pinned SmolVLA checkpoint's input convention instead.
 
+Colours: each episode's cube/target geom colours are randomized in HSV
+around the measured real colours -- cube 1 (darker) ``rgb(42,96,171)``,
+cube 2 (lighter) ``rgb(69,129,214)``, target ``rgb(202,50,60)`` -- hue
++/-10 deg, saturation xU(0.8,1.2), value xU(0.75,1.25), plus a small
+independent per-cube jitter.  The two cubes share one episode jitter draw
+(common lighting), so cube 2 stays lighter than cube 1 in every episode,
+matching the real pair of distinct blues; the policy must find the
+cubes/target by hue family rather than one exact pixel colour.  Tune with
+``--cube-color/--cube2-color/--target-color R,G,B``,
+``--color-hue-deg``, ``--color-sat-jitter``, ``--color-val-jitter``;
+``--fixed-colors`` disables jitter (use ``--cube-color 0,0,255
+--cube2-color 0,0,255 --target-color 255,0,0 --fixed-colors`` to reproduce
+the legacy fixed colours).  Sampled colours are recorded per episode in
+the provenance JSON (``colors``) and trajectory meta.  Colour RNG derives
+from the task seed independently of placements, so jitter does not shift
+placements.
+
 Generate (10 successful episodes to /mnt/e/lerobot/stack_task)::
 
     /home/ka-lina/lerobot/.venv/bin/python sim/generate_stack_dataset.py \
@@ -316,6 +333,11 @@ def collect_one(task_seed: int, attempt_budget: int) -> dict:
     scene, sampler, home = _W["scene"], _W["sampler"], _W["home"]
     pargs, args, defaults = _W["pargs"], _W["args"], _W["defaults"]
     rng = np.random.default_rng(task_seed)
+    # Independent colour stream (derived from task_seed, not drawn from the
+    # placement rng above) so enabling colour jitter never shifts the
+    # placement sequence for a given --seed.
+    color_rng = np.random.default_rng(
+        np.random.SeedSequence([int(task_seed) % (2 ** 32), 0xC0107]))
     failures: list[dict] = []
     for attempt in range(1, attempt_budget + 1):
         placement = sampler.sample(rng)
@@ -323,6 +345,14 @@ def collect_one(task_seed: int, attempt_budget: int) -> dict:
             failures.append({"task_seed": task_seed, "attempt": attempt,
                              "reason": "sampler-exhausted", "placement": None})
             continue
+        cubes_rgb, target_rgb = gst.sample_episode_colors255(
+            color_rng, tuple(args.cube_color), tuple(args.target_color),
+            hue_deg=args.color_hue_deg, sat_frac=args.color_sat_jitter,
+            val_frac=args.color_val_jitter, fixed=args.fixed_colors,
+            n_cubes=len(scene.cubes),
+            cube2_base_rgb255=tuple(args.cube2_color))
+        colors_rec = {"cubes_rgb255": [list(c) for c in cubes_rgb],
+                      "target_rgb255": list(target_rgb)}
         t0 = time.time()
         reason = None
         waypoints = goals = info = metrics = None
@@ -333,6 +363,8 @@ def collect_one(task_seed: int, attempt_budget: int) -> dict:
                 scene, placement, home, args.settle_s)
         except RuntimeError as exc:
             reason = f"settle: {exc}"
+        if reason is None:
+            scene.apply_colors(cubes_rgb, target_rgb)
         if reason is None and not args.no_probe:
             if not probe_ok(scene, home, cube_xyzs, target_xyz, pargs):
                 reason = "ik-probe"
@@ -351,7 +383,8 @@ def collect_one(task_seed: int, attempt_budget: int) -> dict:
         print(f"[task {task_seed} attempt {attempt}] "
               f"target={np.round(placement.target_xy, 3).tolist()} "
               f"cubes={np.round(placement.cube_xys, 3).tolist()} "
-              f"yaw={np.round(placement.cube_yaws, 2).tolist()} -> "
+              f"yaw={np.round(placement.cube_yaws, 2).tolist()} "
+              f"cube_rgb={cubes_rgb} target_rgb={target_rgb} -> "
               f"{reason or 'OK'} ({time.time() - t0:.0f}s)", flush=True)
         if reason is None:
             frames_ref: dict = {}
@@ -366,7 +399,7 @@ def collect_one(task_seed: int, attempt_budget: int) -> dict:
             return {"ok": True, "task_seed": task_seed, "attempts_used": attempt,
                     "failures": failures,
                     "payload": {"states": states, "actions": actions,
-                                "frames_ref": frames_ref,
+                                "frames_ref": frames_ref, "colors": colors_rec,
                                 "placement": asdict(placement),
                                 "settled_cube_m": [np.round(c, 4).tolist()
                                                    for c in cube_xyzs],
@@ -375,7 +408,8 @@ def collect_one(task_seed: int, attempt_budget: int) -> dict:
                                 "waypoints": waypoints,
                                 "n_frames": int(len(states))}}
         fail_rec = {"task_seed": task_seed, "attempt": attempt, "reason": reason,
-                    "placement": asdict(placement), "metrics": metrics}
+                    "placement": asdict(placement), "colors": colors_rec,
+                    "metrics": metrics}
         if reason == "verify" and args.keep_failures and frames is not None:
             fdir = _W["root"] / "failures" / f"task{task_seed}_attempt{attempt}"
             fdir.mkdir(parents=True, exist_ok=True)
@@ -389,6 +423,8 @@ def collect_one(task_seed: int, attempt_budget: int) -> dict:
                          "control_hz": args.control_hz,
                          "joint_order": list(JOINTS),
                          "gripper_force": args.gripper_force,
+                         "cubes_rgb255": colors_rec["cubes_rgb255"],
+                         "target_rgb255": colors_rec["target_rgb255"],
                          "stage_goals": goals},
                 "waypoints": waypoints}, indent=2))
             fail_rec["kept_under"] = str(fdir)
@@ -438,6 +474,24 @@ def main() -> int:
                     help="cube yaw randomized in +/- this, rad (default +/-45 deg)")
     ap.add_argument("--vis-margin", type=float, default=0.88, help="max |NDC| for cube centres in main_cam")
     ap.add_argument("--target-vis-margin", type=float, default=0.78, help="max |NDC| for target centre")
+    # colour randomization (per episode; centred on the measured real colours)
+    ap.add_argument("--cube-color", type=gst._rgb_arg, default=gst.DEFAULT_CUBE_RGB255,
+                    metavar="R,G,B",
+                    help="cube 1 (darker) base colour, ints 0-255 (default: real rgb(42,96,171))")
+    ap.add_argument("--cube2-color", type=gst._rgb_arg, default=gst.DEFAULT_CUBE2_RGB255,
+                    metavar="R,G,B",
+                    help="cube 2 (lighter) base colour, ints 0-255 (default: rgb(69,129,214), derived lighter shade)")
+    ap.add_argument("--target-color", type=gst._rgb_arg, default=gst.DEFAULT_TARGET_RGB255,
+                    metavar="R,G,B",
+                    help="base target colour, ints 0-255 (default: real rgb(202,50,60))")
+    ap.add_argument("--color-hue-deg", type=float, default=10.0,
+                    help="per-episode hue jitter +/- degrees in HSV (default 10)")
+    ap.add_argument("--color-sat-jitter", type=float, default=0.20,
+                    help="per-episode saturation scale jitter fraction (default 0.20)")
+    ap.add_argument("--color-val-jitter", type=float, default=0.25,
+                    help="per-episode brightness (HSV value) scale jitter fraction (default 0.25)")
+    ap.add_argument("--fixed-colors", action="store_true",
+                    help="disable colour jitter: every episode uses --cube-color/--cube2-color/--target-color exactly")
     # planner passthrough (same meaning/defaults as generate_stack_trajectory.py)
     ap.add_argument("--control-hz", type=int, default=defaults["control_hz"])
     ap.add_argument("--clearance", type=float, default=defaults["clearance"])
@@ -472,6 +526,10 @@ def main() -> int:
         ap.error(f"this generator stacks exactly 2 cubes, got {args.cubes!r}")
     if args.num_episodes < 1:
         ap.error("--num-episodes must be >= 1")
+    if not 0.0 <= args.color_hue_deg <= 180.0:
+        ap.error("--color-hue-deg must be in [0, 180]")
+    if not (0.0 <= args.color_sat_jitter <= 0.95 and 0.0 <= args.color_val_jitter <= 0.95):
+        ap.error("--color-sat-jitter/--color-val-jitter must be in [0, 0.95]")
     workers = args.workers if args.workers is not None else max(
         1, min(8, (os.cpu_count() or 4) // 4))
     if workers < 1:
@@ -573,6 +631,13 @@ def main() -> int:
                 "adapter": ({"scale_per_radian": scale.tolist(),
                               "offset": offset.tolist()} if args.adapter else None),
                 "image_size": [args.image_width, args.image_height],
+                "colors": {"cube_base_rgb255": list(args.cube_color),
+                           "cube2_base_rgb255": list(args.cube2_color),
+                           "target_base_rgb255": list(args.target_color),
+                           "hue_deg": args.color_hue_deg,
+                           "sat_jitter": args.color_sat_jitter,
+                           "val_jitter": args.color_val_jitter,
+                           "fixed": bool(args.fixed_colors)},
                 "workers": workers,
                 "planner": {k: getattr(pargs, k) for k in
                             ("clearance", "carry_margin", "transit_extra",
@@ -628,12 +693,15 @@ def main() -> int:
                          "control_hz": args.control_hz,
                          "joint_order": list(JOINTS),
                          "gripper_force": args.gripper_force,
+                         "cubes_rgb255": payload["colors"]["cubes_rgb255"],
+                         "target_rgb255": payload["colors"]["target_rgb255"],
                          "units": prov["units"],
                          "stage_goals": payload["goals"]},
                 "waypoints": payload["waypoints"]}, indent=2))
         prov["episodes"].append({
             "episode_index": ep_idx, "task_seed": task_seed,
-            "seed": args.seed, "placement": payload["placement"],
+            "seed": args.seed, "colors": payload["colors"],
+            "placement": payload["placement"],
             "settled_cube_m": payload["settled_cube_m"],
             "target_m": payload["target_m"], "frames": payload["n_frames"],
             "duration_s": round(len(payload["waypoints"]) / args.control_hz, 2),

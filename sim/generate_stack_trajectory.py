@@ -83,6 +83,7 @@ Exit code 0 means both cubes verified on the target / stacked; 2 means not.
 from __future__ import annotations
 
 import argparse
+import colorsys
 import json
 import re
 import sys
@@ -100,6 +101,116 @@ JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex",
           "wrist_flex", "wrist_roll", "gripper")
 HOME_FALLBACK = np.array([0.0, -0.7, 0.8, 0.5, 0.0, 0.8])
 DOWN = np.array([0.0, 0.0, -1.0])  # desired tool approach (site +Z) when grasping
+
+# Real-world colours (measured from the physical cubes/target, RGB 0-255):
+# the two cubes are DIFFERENT blues -- cube 1 is the darker rgb(42, 96, 171),
+# cube 2 a slightly lighter blue -- and the target is ~rgb(202, 50, 60).  The
+# stock scene XML uses pure blue (0, 0, 255) / pure red (255, 0, 0); dataset
+# generation randomizes around these real centres instead (see
+# sample_color255), which also covers sim-vs-camera lighting mismatch.  Pass
+# 0,0,255 / 255,0,0 with jitter off to reproduce the legacy fixed colours.
+DEFAULT_CUBE_RGB255 = (42, 96, 171)     # cube 1: darker blue (as measured)
+# Cube 2: slightly lighter blue.  No separate measurement was provided, so
+# this is derived from cube 1 in HSV (same hue, value x1.25, saturation x0.90);
+# override with --cube2-color once the lighter cube is measured.
+DEFAULT_CUBE2_RGB255 = (69, 129, 214)
+DEFAULT_TARGET_RGB255 = (202, 50, 60)
+# Small extra per-cube jitter around each cube's per-episode colour, so the
+# two physical cubes (slightly different print/dye) need not be pixel-identical.
+PER_CUBE_HUE_DEG = 3.0
+PER_CUBE_SAT_FRAC = 0.08
+PER_CUBE_VAL_FRAC = 0.08
+
+
+def parse_rgb255(text: str, what: str = "color") -> tuple[int, int, int]:
+    """Parse ``R,G,B`` (ints 0-255) into an RGB tuple."""
+    parts = text.replace(",", " ").split()
+    if len(parts) != 3:
+        raise ValueError(f"{what} needs 3 comma/space separated ints 0-255, got {text!r}")
+    try:
+        rgb = tuple(int(p) for p in parts)
+    except ValueError:
+        raise ValueError(f"{what} needs integer channels 0-255, got {text!r}") from None
+    if any(not 0 <= c <= 255 for c in rgb):
+        raise ValueError(f"{what} channels must be in 0-255, got {text!r}")
+    return rgb  # type: ignore[return-value]
+
+
+def _rgb_arg(text: str) -> tuple[int, int, int]:
+    try:
+        return parse_rgb255(text, "color")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _apply_hsv_jitter(rgb255: tuple[int, int, int], hue_deg_offset: float,
+                      sat_scale: float, val_scale: float) -> tuple[int, int, int]:
+    r, g, b = (c / 255.0 for c in rgb255)
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    h = ((h * 360.0 + hue_deg_offset) % 360.0) / 360.0
+    s = float(np.clip(s * sat_scale, 0.0, 1.0))
+    v = float(np.clip(v * val_scale, 0.0, 1.0))
+    r, g, b = colorsys.hsv_to_rgb(h, s, v)
+    return tuple(int(round(255.0 * float(np.clip(c, 0.0, 1.0)))) for c in (r, g, b))  # type: ignore[return-value]
+
+
+def _draw_hsv_jitter(rng: np.random.Generator, hue_deg: float, sat_frac: float,
+                     val_frac: float) -> tuple[float, float, float]:
+    """One (hue offset deg, sat scale, val scale) draw; zero amounts draw nothing."""
+    dh = float(rng.uniform(-hue_deg, hue_deg)) if hue_deg > 0 else 0.0
+    ss = float(rng.uniform(1.0 - sat_frac, 1.0 + sat_frac)) if sat_frac > 0 else 1.0
+    vs = float(rng.uniform(1.0 - val_frac, 1.0 + val_frac)) if val_frac > 0 else 1.0
+    return dh, ss, vs
+
+
+def sample_color255(rng: np.random.Generator, base_rgb255: tuple[int, int, int],
+                    hue_deg: float = 10.0, sat_frac: float = 0.20,
+                    val_frac: float = 0.25) -> tuple[int, int, int]:
+    """Jitter ``base_rgb255`` in HSV: hue +/- ``hue_deg``, saturation/value
+    scaled by ``U(1-frac, 1+frac)`` (clipped).  HSV (not per-channel RGB)
+    keeps the colour recognizably the same family -- blue stays blue, red
+    stays red -- while covering lighting/exposure/dye variation."""
+    dh, ss, vs = _draw_hsv_jitter(rng, hue_deg, sat_frac, val_frac)
+    return _apply_hsv_jitter(base_rgb255, dh, ss, vs)
+
+
+def sample_episode_colors255(rng: np.random.Generator,
+                             cube_base_rgb255: tuple[int, int, int],
+                             target_base_rgb255: tuple[int, int, int],
+                             hue_deg: float = 10.0, sat_frac: float = 0.20,
+                             val_frac: float = 0.25, fixed: bool = False,
+                             n_cubes: int = 2,
+                             cube2_base_rgb255: tuple[int, int, int] | None = None,
+                             ) -> tuple[list[tuple[int, int, int]], tuple[int, int, int]]:
+    """Per-episode (cube colours, target colour).
+
+    With ``cube2_base_rgb255`` (the two-distinct-blues case): cube 1 jitters
+    around ``cube_base_rgb255`` (darker) and cube 2 around
+    ``cube2_base_rgb255`` (lighter), but both share ONE episode jitter draw
+    (same hue offset / sat / val scales, like common lighting), so cube 2
+    stays lighter than cube 1 in every episode; a small independent
+    per-cube jitter still applies.  Without it (legacy): one shared episode
+    cube colour around ``cube_base_rgb255`` plus per-cube jitter.  The
+    target always samples independently around its base.  ``fixed`` returns
+    the bases unchanged (no RNG draws)."""
+    bases = [tuple(cube_base_rgb255)] * n_cubes  # type: ignore[list-item]
+    if cube2_base_rgb255 is not None and n_cubes >= 2:
+        bases[1] = tuple(cube2_base_rgb255)
+    if fixed:
+        return bases, tuple(target_base_rgb255)  # type: ignore[arg-type]
+    if cube2_base_rgb255 is not None and n_cubes >= 2:
+        dh, ss, vs = _draw_hsv_jitter(rng, hue_deg, sat_frac, val_frac)
+        cubes = [sample_color255(
+            rng, _apply_hsv_jitter(base, dh, ss, vs),
+            PER_CUBE_HUE_DEG, PER_CUBE_SAT_FRAC, PER_CUBE_VAL_FRAC)
+            for base in bases]
+    else:
+        episode_cube = sample_color255(rng, cube_base_rgb255, hue_deg, sat_frac, val_frac)
+        cubes = [sample_color255(rng, episode_cube, PER_CUBE_HUE_DEG,
+                                 PER_CUBE_SAT_FRAC, PER_CUBE_VAL_FRAC)
+                 for _ in range(n_cubes)]
+    target = sample_color255(rng, target_base_rgb255, hue_deg, sat_frac, val_frac)
+    return cubes, target
 
 
 def load_defaults() -> dict:
@@ -258,6 +369,7 @@ class Scene:
         if self.target_id < 0:
             raise ValueError(f"target body '{target_name}' not found")
         self.target_half = self._geom_half_size(self.target_id)
+        self.target_geom_id = self._first_geom_id(self.target_id)
         self.cubes: list[dict] = []
         for name in cube_names:
             cid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, name)
@@ -266,6 +378,7 @@ class Scene:
             jnt = int(m.body_jntadr[cid]) if int(m.body_jntnum[cid]) else -1
             self.cubes.append({
                 "name": name, "id": cid, "half": self._geom_half_size(cid),
+                "geom": self._first_geom_id(cid),
                 "init": m.body_pos[cid].copy(), "jnt": jnt,
                 "qadr": int(m.jnt_qposadr[jnt]) if jnt >= 0 else -1,
             })
@@ -279,6 +392,31 @@ class Scene:
             if m.geom_bodyid[gi] == body_id:
                 return m.geom_size[gi].copy()
         raise ValueError(f"body {body_id} has no geom")
+
+    def _first_geom_id(self, body_id: int) -> int:
+        for gi in range(self.model.ngeom):
+            if self.model.geom_bodyid[gi] == body_id:
+                return gi
+        raise ValueError(f"body {body_id} has no geom")
+
+    def apply_colors(self, cube_rgbs255: list[tuple[int, int, int]],
+                     target_rgb255: tuple[int, int, int]) -> None:
+        """Set cube/target geom colours (RGB 0-255) for rendering.
+
+        Runtime-only: mutates ``model.geom_rgba`` of this Scene's model (each
+        forked worker owns its copy, so per-episode colours never leak across
+        episodes/workers); the scene XML is unchanged.  Works because the
+        cube/target geoms carry an ``rgba`` attribute and no ``material=`` in
+        the XML -- with a material, the material's rgba would win instead.
+        """
+        if len(cube_rgbs255) != len(self.cubes):
+            raise ValueError(f"need {len(self.cubes)} cube colours, got {cube_rgbs255!r}")
+        for cube, rgb in zip(self.cubes, cube_rgbs255):
+            self.model.geom_rgba[cube["geom"]] = [rgb[0] / 255.0, rgb[1] / 255.0,
+                                                  rgb[2] / 255.0, 1.0]
+        self.model.geom_rgba[self.target_geom_id] = [target_rgb255[0] / 255.0,
+                                                     target_rgb255[1] / 255.0,
+                                                     target_rgb255[2] / 255.0, 1.0]
 
     # -- state helpers -----------------------------------------------------
     def set_arm(self, data: mujoco.MjData, q6: np.ndarray) -> None:
@@ -646,6 +784,12 @@ def main() -> int:
                     help="start offset of an auto-cloned 2nd cube rel. to cube 1 "
                          "(default -0.09,0,0: same row as cube 1/target, clear of the wrist_flex limit)")
     ap.add_argument("--target", default="red_target")
+    ap.add_argument("--cube-color", type=_rgb_arg, default=None, metavar="R,G,B",
+                    help="cube 1 (darker) colour 0-255 (default: replayed meta colour, else real rgb(42,96,171))")
+    ap.add_argument("--cube2-color", type=_rgb_arg, default=None, metavar="R,G,B",
+                    help="cube 2 (lighter) colour 0-255 (default: replayed meta colour, else rgb(69,129,214))")
+    ap.add_argument("--target-color", type=_rgb_arg, default=None, metavar="R,G,B",
+                    help="target colour 0-255 (default: replayed meta colour, else real rgb(202,50,60))")
     ap.add_argument("--plan-only", action="store_true", help="compute + save the trajectory, do not simulate it")
     ap.add_argument("--replay", metavar="JSON", help="execute a previously saved trajectory JSON")
     ap.add_argument("--out", default=None, help="trajectory JSON path (default: <scene dir>/stack_trajectory.json)")
@@ -695,6 +839,23 @@ def main() -> int:
             f = float(meta["gripper_force"])
             scene.model.actuator_forcerange[scene.act_ids[5]] = [-f, f]
             print(f"Applying saved gripper force override ±{f} N·m from trajectory meta")
+        meta_cubes = meta.get("cubes_rgb255")
+        meta_target = meta.get("target_rgb255")
+        if (meta_cubes and len(meta_cubes) == len(scene.cubes)
+                and args.cube_color is None and args.cube2_color is None):
+            cube_rgbs = [tuple(c) for c in meta_cubes]
+        else:
+            first = (args.cube_color or (tuple(meta_cubes[0]) if meta_cubes else None)
+                     or DEFAULT_CUBE_RGB255)
+            second = (args.cube2_color
+                      or (tuple(meta_cubes[1]) if meta_cubes and len(meta_cubes) > 1 else None)
+                      or DEFAULT_CUBE2_RGB255)
+            cube_rgbs = ([first, second] + [first] * len(scene.cubes))[:len(scene.cubes)]
+        target_rgb = (args.target_color or (tuple(meta_target) if meta_target else None)
+                      or DEFAULT_TARGET_RGB255)
+        scene.apply_colors(cube_rgbs, target_rgb)
+        print(f"Replay colours: cubes_rgb255={[list(c) for c in cube_rgbs]} "
+              f"target_rgb255={list(target_rgb)}")
         scene.reset_home(np.array(meta.get("home_rad", home)))
         info = execute(scene, waypoints, args, args.settle_s)
         return 0 if verify(scene, info, "Replay result:", args) else 2
@@ -725,10 +886,17 @@ def main() -> int:
     print(f"Trajectory: {len(waypoints)} samples @ {args.control_hz} Hz "
           f"({len(waypoints) / args.control_hz:.1f} s)")
 
+    cube_rgb = args.cube_color or DEFAULT_CUBE_RGB255
+    cube2_rgb = args.cube2_color or DEFAULT_CUBE2_RGB255
+    cube_rgbs = ([cube_rgb, cube2_rgb] + [cube_rgb] * len(scene.cubes))[:len(scene.cubes)]
+    target_rgb = args.target_color or DEFAULT_TARGET_RGB255
+    scene.apply_colors(cube_rgbs, target_rgb)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps({
         "meta": {"xml": str(xml_path), "cubes": [{"name": c["name"], "start_m": x.tolist()}
                                                  for c, x in zip(scene.cubes, cube_xyzs)],
+                 "cubes_rgb255": [list(c) for c in cube_rgbs],
+                 "target_rgb255": list(target_rgb),
                  "target": args.target,
                  "control_hz": args.control_hz, "home_rad": home.tolist(),
                  "target_m": target_xyz.tolist(),

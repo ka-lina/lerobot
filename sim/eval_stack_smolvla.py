@@ -25,6 +25,11 @@ full-length episode takes minutes: start with --episodes 10.
     # only if the dataset was generated with --adapter:
     ... --adapter
 
+    # colours default to the fixed real colours (rgb(42,96,171) cubes,
+    # rgb(202,50,60) target); --randomize-colors samples per-episode HSV
+    # jitter around them (same distribution as generation) for a
+    # colour-robustness eval.  --cube-color/--target-color override the centres.
+
     # record an animated GIF of a rollout (main + wrist cam side by side):
     ... --episodes 1 --save-gif-dir outputs/smolvla_stack/gifs --gif-cams both
 
@@ -100,6 +105,21 @@ def main() -> int:
     ap.add_argument("--xml", default=str(gst.DEFAULT_XML))
     ap.add_argument("--cubes", default="blue_cube,blue_cube_2")
     ap.add_argument("--target", default="red_target")
+    ap.add_argument("--cube-color", type=gst._rgb_arg, default=gst.DEFAULT_CUBE_RGB255,
+                    metavar="R,G,B",
+                    help="cube 1 (darker) colour 0-255 (default: real rgb(42,96,171)); fixed unless --randomize-colors")
+    ap.add_argument("--cube2-color", type=gst._rgb_arg, default=gst.DEFAULT_CUBE2_RGB255,
+                    metavar="R,G,B",
+                    help="cube 2 (lighter) colour 0-255 (default: rgb(69,129,214)); fixed unless --randomize-colors")
+    ap.add_argument("--target-color", type=gst._rgb_arg, default=gst.DEFAULT_TARGET_RGB255,
+                    metavar="R,G,B",
+                    help="target colour 0-255 (default: real rgb(202,50,60)); fixed unless --randomize-colors")
+    ap.add_argument("--color-hue-deg", type=float, default=10.0)
+    ap.add_argument("--color-sat-jitter", type=float, default=0.20)
+    ap.add_argument("--color-val-jitter", type=float, default=0.25)
+    ap.add_argument("--randomize-colors", action="store_true",
+                    help="sample per-episode colours around --cube-color/--target-color "
+                         "(same HSV jitter as dataset generation) instead of fixed colours")
     ap.add_argument("--image-width", type=int, default=480)
     ap.add_argument("--image-height", type=int, default=360)
     ap.add_argument("--stack-tol", type=float, default=0.012)
@@ -180,6 +200,21 @@ def main() -> int:
                             "error": "sampler-exhausted"})
             continue
         placement, cube_xyzs, _target_xyz = placed
+        if args.randomize_colors:
+            color_rng = np.random.default_rng(np.random.SeedSequence(
+                [(args.seed + ep) % (2 ** 32), 0xC0107]))
+            cubes_rgb, target_rgb = gst.sample_episode_colors255(
+                color_rng, tuple(args.cube_color), tuple(args.target_color),
+                hue_deg=args.color_hue_deg, sat_frac=args.color_sat_jitter,
+                val_frac=args.color_val_jitter, n_cubes=len(scene.cubes),
+                cube2_base_rgb255=tuple(args.cube2_color))
+        else:
+            pair = [tuple(args.cube_color), tuple(args.cube2_color)]
+            cubes_rgb = (pair + pair[:1] * len(scene.cubes))[:len(scene.cubes)]
+            target_rgb = tuple(args.target_color)
+        scene.apply_colors(cubes_rgb, target_rgb)
+        colors_rec = {"cubes_rgb255": [list(c) for c in cubes_rgb],
+                      "target_rgb255": list(target_rgb)}
         if hasattr(policy, "reset"):
             policy.reset()
 
@@ -228,7 +263,7 @@ def main() -> int:
         ok, metrics = gsd.assess(scene, info, args.stack_tol)
         cube1 = metrics["cubes"][0]["placed"] if metrics else False
         rec = {"episode": ep, "seed": args.seed + ep, "success": bool(ok),
-               "cube1_placed": bool(cube1), "steps": steps_run,
+               "cube1_placed": bool(cube1), "steps": steps_run, "colors": colors_rec,
                "elapsed_s": round(time.time() - t0, 1),
                "target_m": metrics["target_m"] if metrics else None,
                "cubes": metrics["cubes"] if metrics else None}
@@ -255,6 +290,13 @@ def main() -> int:
                "successes": n_ok, "success_rate": n_ok / max(len(results), 1),
                "cube1_only_rate": n_c1 / max(len(results), 1),
                "n_action_steps": policy.config.n_action_steps, "adapter": args.adapter,
+               "cube_color_rgb255": list(args.cube_color),
+               "cube2_color_rgb255": list(args.cube2_color),
+               "target_color_rgb255": list(args.target_color),
+               "randomize_colors": bool(args.randomize_colors),
+               "color_hue_deg": args.color_hue_deg,
+               "color_sat_jitter": args.color_sat_jitter,
+               "color_val_jitter": args.color_val_jitter,
                "gif_dir": str(gif_dir) if gif_dir else None}
     print("\n=== SUMMARY ===")
     print(json.dumps(summary, indent=2))
