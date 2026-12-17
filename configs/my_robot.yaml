@@ -7,8 +7,8 @@ robot:
   id: "so101"                     # Robot ID for calibration files (must match calibration filename, e.g., so101.json)
   calibration_dir: null           # Optional: custom calibration directory (default: ~/.cache/huggingface/lerobot/calibration/robots/so_follower/)
   coordinate_profile: "configs/act_coordinate_profile.json"
-  # Same arm pose in URDF coordinates; gripper open as in ACT training.
-  home_pose: [0.07518296018233868, -1.7752487807385489, 1.4177447582038096, 1.2167436390563202, 0.1488328223068157, 0.8]
+  # User-confirmed home; gripper at its measured driver-zero position.
+  home_pose: [0.07518296018233868, -1.7752487807385489, 1.4177447582038096, 1.2167436390563202, 0.1488328223068157, -0.09819874472759305]
   # Joint limits in RADIANS (min, max) for each of 6 joints
   # Get these from motor specs or by moving to extremes
   joint_limits:
@@ -108,6 +108,7 @@ safety:
   camera_stale_timeout_s: 0.5      # Max age of camera frame
   estop_key: "space"               # Keyboard key for software E-stop
   home_pose_tolerance: 0.087       # ~5 degrees tolerance for home pose check
+  require_gripper_open_at_start: false  # User approved starting at recorded gripper home.
   max_loop_overruns: 5             # Max consecutive loop overruns before abort
 
 episode:

@@ -152,6 +152,7 @@ class SafetyConfig:
     camera_stale_timeout_s: float = 0.5
     estop_key: str = "space"
     home_pose_tolerance: float = 0.087  # ~5 degrees in radians
+    require_gripper_open_at_start: bool = True
     max_loop_overruns: int = 5
 
 @dataclass
@@ -279,6 +280,7 @@ def parse_config(config: dict) -> AppConfig:
             camera_stale_timeout_s=safety_cfg['camera_stale_timeout_s'],
             estop_key=safety_cfg['estop_key'],
             home_pose_tolerance=safety_cfg.get('home_pose_tolerance', 0.087),
+            require_gripper_open_at_start=safety_cfg.get('require_gripper_open_at_start', True),
             max_loop_overruns=safety_cfg.get('max_loop_overruns', 5),
         ),
         episode=EpisodeConfig(
@@ -1553,11 +1555,13 @@ def run_startup_checks(config: AppConfig, robot: RobotController, cameras: Camer
         logger.error("Robot not at home pose! Move robot to home position manually.")
         return False
 
-    # Check gripper open
-    logger.info("Checking gripper open...")
-    if not robot.verify_gripper_open():
-        logger.error("Gripper not open!")
-        return False
+    if config.safety.require_gripper_open_at_start:
+        logger.info("Checking gripper open...")
+        if not robot.verify_gripper_open():
+            logger.error("Gripper not open!")
+            return False
+    else:
+        logger.info("Starting gripper at configured home position (already verified)")
 
     # Check cameras
     logger.info("Checking cameras...")
