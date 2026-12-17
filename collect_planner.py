@@ -404,38 +404,96 @@ def preview(spec, app, mapping, limits, velocity, acceleration):
     print(f"Forward {len(forward.actions)/app.control_hz:.1f}s; reset {len(reverse.actions)/app.control_hz:.1f}s. Plans: {output}")
 
 
-def teach(args, spec, app, mapping, limits):
+TEACH_HINTS = {
+    "home": "Пустой захват; рука вне зон кубика и цели, обе области видны камере.",
+    "pick_approach": "Открытый захват над кубиком на исходной точке, с запасом высоты.",
+    "pick": "Кубик стоит на исходной точке между открытыми пальцами; не зажимайте его.",
+    "transfer": "Высокая промежуточная поза; можно без кубика, оставьте место для переноса.",
+    "place_approach": "Захват над выбранной точкой отпускания на красной мишени.",
+    "place": "Кубик стоит на мишени между открытыми пальцами; поза подходит для обратного захвата.",
+    "gripper_open": "Пустой захват раскрыт достаточно для кубика; положение остальных суставов не важно.",
+    "gripper_closed": "Закройте ПУСТОЙ захват, без кубика между пальцами; положение руки не важно.",
+}
+
+
+def teaching_document(spec):
     path = Path(spec["poses_path"])
     profile_id = read(spec["coordinate_profile"])["profile_id"]
     doc = read(path) if path.exists() else {"profile_id": profile_id, "joint_names": JOINTS, "poses": {}}
     if doc["profile_id"] != profile_id or doc["joint_names"] != JOINTS:
         raise ValueError("Existing teaching file uses another coordinate profile")
+    return path, doc
+
+
+def release_for_teaching(hardware):
+    print("Поддерживайте руку: после отключения torque она не удерживает собственный вес.")
+    if input("Введите FREE, чтобы отключить torque для ручной записи: ").strip() != "FREE":
+        raise RuntimeError("Torque release cancelled")
+    hardware.robot.bus.disable_torque()
+    print("Torque отключён и останется отключённым после выхода. Поддерживайте руку.")
+
+
+def capture_teaching_pose(hardware, path, doc, name, spec, limits):
+    values = []
+    for _ in range(5):
+        values.append(hardware.state())
+        time.sleep(0.05)
+    if np.max(np.ptp(values, axis=0)) > 0.02:
+        raise ValueError("Удерживайте руку неподвижно перед сохранением позы")
+    q, frames, _ = hardware.snapshot(spec["execution"])
+    if np.max(np.ptp([*values, q], axis=0)) > 0.02:
+        raise ValueError("Рука сместилась при получении снимка; повторите запись")
+    if np.any(q < limits[:, 0]) or np.any(q > limits[:, 1]):
+        raise ValueError("Measured pose is outside configured/calibrated joint limits")
+    for camera, image in frames.items():
+        out = path.parent / "teaching_images" / f"{name}_{camera}.png"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(str(out), cv2.cvtColor(image, cv2.COLOR_RGB2BGR)):
+            raise IOError(f"Cannot save teaching image: {out}")
+    doc["poses"][name] = q.tolist()
+    doc["updated_utc"] = datetime.now(timezone.utc).isoformat()
+    write(path, doc)
+    print(f"Сохранена {name}: {q.tolist()}", flush=True)
+
+
+def teach(args, spec, app, mapping, limits):
+    path, doc = teaching_document(spec)
     if args.pose in doc["poses"] and not args.overwrite:
         raise ValueError("Pose exists; use --overwrite to replace this pose")
     with Hardware(app, mapping) as hardware:
         if args.release:
-            print("Support the arm before releasing torque. It remains released after teach exits.")
-            if input("Type FREE to release motors for manual teaching: ").strip() != "FREE":
-                raise RuntimeError("Torque release cancelled")
-            hardware.robot.bus.disable_torque()
+            release_for_teaching(hardware)
             input("Move the supported arm to the teaching pose, hold it still, then press Enter: ")
-        values = []
-        for _ in range(5):
-            values.append(hardware.state())
-            time.sleep(0.05)
-        if np.max(np.ptp(values, axis=0)) > 0.02:
-            raise ValueError("Hold the arm still before capturing a teaching pose")
-        q, frames, _ = hardware.snapshot(spec["execution"])
-        if np.any(q < limits[:, 0]) or np.any(q > limits[:, 1]):
-            raise ValueError("Measured pose is outside configured/calibrated joint limits")
-        doc["poses"][args.pose] = q.tolist()
-        doc["updated_utc"] = datetime.now(timezone.utc).isoformat()
-        write(path, doc)
-        for name, image in frames.items():
-            out = path.parent / "teaching_images" / f"{args.pose}_{name}.png"
-            out.parent.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(out), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
-        print(f"Recorded {args.pose}: {q.tolist()}. No motor commands sent.")
+        capture_teaching_pose(hardware, path, doc, args.pose, spec, limits)
+
+
+def teach_sequence(args, spec, app, mapping, limits):
+    path, doc = teaching_document(spec)
+    pending = [name for name in POSES if args.overwrite or name not in doc["poses"]]
+    if not pending:
+        print("Все 8 поз уже сохранены. Для повторной записи добавьте --overwrite.")
+        return
+    print(f"Последовательная запись: {len(pending)} поз. Enter — сохранить, q — выйти.")
+    print(f"Каждая поза сохраняется сразу в {path}; повторный запуск продолжит незаписанные.")
+    with Hardware(app, mapping) as hardware:
+        if args.release:
+            release_for_teaching(hardware)
+        for index, name in enumerate(pending, 1):
+            print(f"\n[{index}/{len(pending)}] {name}\n{TEACH_HINTS[name]}", flush=True)
+            while True:
+                answer = input("Установите позу, удерживайте руку неподвижно и нажмите Enter (q — выход): ").strip().lower()
+                if answer == "q":
+                    print("Запись прервана. Сохранённые позы остаются в файле.")
+                    return
+                if answer:
+                    print("Нажмите Enter для записи или введите q для выхода.")
+                    continue
+                try:
+                    capture_teaching_pose(hardware, path, doc, name, spec, limits)
+                    break
+                except (ValueError, TimeoutError) as error:
+                    print(f"Поза не сохранена: {error}. Исправьте положение и повторите Enter.")
+    print("Все 8 поз сохранены. Верните кубик на исходную точку, цель оставьте пустой, руку — в home.")
 
 
 def regions(args, spec, app, mapping):
@@ -460,7 +518,7 @@ def regions(args, spec, app, mapping):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["snapshot", "teach", "regions", "preview", "check", "collect"])
+    parser.add_argument("command", choices=["snapshot", "teach", "teach-sequence", "regions", "preview", "check", "collect"])
     parser.add_argument("--config", default="configs/auto-real.yaml")
     parser.add_argument("--pose", choices=POSES)
     parser.add_argument("--overwrite", action="store_true")
@@ -473,8 +531,8 @@ def main():
         parser.error("teach requires --pose")
     if args.execute and args.command != "collect":
         parser.error("--execute is only valid for collect")
-    if args.release and args.command != "teach":
-        parser.error("--release is only valid for teach")
+    if args.release and args.command not in ("teach", "teach-sequence"):
+        parser.error("--release is only valid for teach and teach-sequence")
     spec, app, mapping, limits, velocity, acceleration = configuration(args.config)
     if args.command == "snapshot":
         with Hardware(app, mapping) as hardware:
@@ -489,6 +547,8 @@ def main():
             print("Saved read-only snapshot:", output)
     elif args.command == "teach":
         teach(args, spec, app, mapping, limits)
+    elif args.command == "teach-sequence":
+        teach_sequence(args, spec, app, mapping, limits)
     elif args.command == "regions":
         regions(args, spec, app, mapping)
     elif args.command == "preview":
@@ -509,5 +569,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     try:
         main()
+    except (KeyboardInterrupt, EOFError):
+        raise SystemExit("Ввод прерван. Уже записанные позы сохранены.")
     except (ValueError, RuntimeError, TimeoutError, InterruptedError, FileNotFoundError) as error:
         raise SystemExit(str(error))

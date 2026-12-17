@@ -1,4 +1,5 @@
 import io
+from contextlib import redirect_stdout
 import json
 from pathlib import Path
 import tempfile
@@ -11,7 +12,7 @@ import yaml
 import numpy as np
 
 from collect_planner import (Stop, execute_plan, features_for, frame_for, open_dataset,
-                             reject_pending)
+                             reject_pending, teach_sequence)
 from planner_core import JOINTS, POSES, Plan, make_plan, validate_poses, verify_layout
 
 
@@ -67,6 +68,57 @@ class PlanningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 execute_plan(hardware, bad, spec, stop, io.StringIO())
             self.assertEqual(commands, [])
+
+
+class TeachingSequenceTests(unittest.TestCase):
+    class Hardware:
+        def __init__(self):
+            self.q=np.zeros(6)
+        def __enter__(self): return self
+        def __exit__(self,*args): return False
+        def state(self): return self.q.copy()
+        def snapshot(self,execution):
+            return self.q.copy(),{'front':np.zeros((16,16,3),np.uint8),'wrist':np.zeros((16,16,3),np.uint8)},{}
+
+    def test_enter_saves_each_pose_and_resume_preserves_existing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder=Path(folder);profile=folder/'profile.json';profile.write_text('{"profile_id":"test"}')
+            path=folder/'poses.json';spec={'poses_path':str(path),'coordinate_profile':str(profile),'execution':{}}
+            args=SimpleNamespace(overwrite=False,release=False)
+            hardware=self.Hardware()
+            with patch('collect_planner.Hardware',return_value=hardware),patch('collect_planner.time.sleep'),redirect_stdout(io.StringIO()):
+                with patch('builtins.input',side_effect=['','','q']):
+                    teach_sequence(args,spec,None,None,np.array([[-2.,2.]]*6))
+                first=json.loads(path.read_text())
+                self.assertEqual(list(first['poses']),POSES[:2])
+                hardware.q[:]=.2
+                with patch('builtins.input',side_effect=['']*6):
+                    teach_sequence(args,spec,None,None,np.array([[-2.,2.]]*6))
+                result=json.loads(path.read_text())
+                self.assertEqual(list(result['poses']),POSES)
+                self.assertEqual(result['poses']['home'],[0.]*6)
+                self.assertEqual(result['poses']['gripper_closed'],[.2]*6)
+                self.assertEqual(len(list((folder/'teaching_images').glob('*.png'))),16)
+                # Once complete, the command must neither open hardware nor prompt.
+                with patch('collect_planner.Hardware') as opening,patch('builtins.input') as prompt:
+                    teach_sequence(args,spec,None,None,np.array([[-2.,2.]]*6))
+                    opening.assert_not_called();prompt.assert_not_called()
+
+    def test_unstable_pose_retries_same_step_before_saving(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder=Path(folder);profile=folder/'profile.json';profile.write_text('{"profile_id":"test"}')
+            path=folder/'poses.json'
+            path.write_text(json.dumps({'profile_id':'test','joint_names':JOINTS,'poses':{n:[0.]*6 for n in POSES[:-1]}}))
+            spec={'poses_path':str(path),'coordinate_profile':str(profile),'execution':{}}
+            args=SimpleNamespace(overwrite=False,release=False)
+            hardware=self.Hardware();hardware.q[:]=.2
+            samples=[np.full(6,i*.01) for i in range(5)]+[np.full(6,.2)]*5
+            with patch('collect_planner.Hardware',return_value=hardware),patch.object(hardware,'state',side_effect=samples),patch('collect_planner.time.sleep'),redirect_stdout(io.StringIO()) as output:
+                with patch('builtins.input',side_effect=['','']) as prompt:
+                    teach_sequence(args,spec,None,None,np.array([[-2.,2.]]*6))
+                    self.assertEqual(prompt.call_count,2)
+            self.assertIn('Поза не сохранена',output.getvalue())
+            self.assertEqual(json.loads(path.read_text())['poses']['gripper_closed'],[.2]*6)
 
 
 class VisionTests(unittest.TestCase):
