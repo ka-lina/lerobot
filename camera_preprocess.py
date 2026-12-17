@@ -1,9 +1,11 @@
 #!/usr/bin/env python
 """
-Camera Preprocessing Module for ACT Deployment
+Camera Preprocessing Module for LeRobot Policy Deployment
 
-This module handles the transformation of raw camera frames (1280x720) to the
-resolution expected by the policy (480x360) using a crop-then-resize strategy.
+By default this module transforms raw camera frames (1280x720) to the policy
+resolution (480x360) using crop-then-resize. SmolVLA can instead set
+``preserve_aspect: true`` to pass each camera's native-size RGB frame through;
+SmolVLA then performs its own aspect-preserving resize and padding.
 
 Pipeline order (CRITICAL - must match training):
 1. Read raw frame at native resolution
@@ -66,11 +68,21 @@ class CameraPreprocessConfig:
     target_value_range: Literal["uint8_0_255", "float32_0_1", "float32_neg1_1", "imagenet_norm"]
     imagenet_mean: list[float]
     imagenet_std: list[float]
+    preserve_aspect: bool = False
 
     def __post_init__(self):
         # Validate aspect strategy
         if self.aspect_strategy != "crop_then_resize":
             raise ValueError(f"aspect_strategy must be 'crop_then_resize', got {self.aspect_strategy}")
+
+        if self.preserve_aspect:
+            if self.undistort != "none":
+                raise ValueError("preserve_aspect mode currently requires undistort='none'")
+            if self.target_color_order not in ("RGB", "BGR"):
+                raise ValueError(f"target_color_order must be 'RGB' or 'BGR', got {self.target_color_order}")
+            if self.target_value_range not in ("uint8_0_255", "float32_0_1"):
+                raise ValueError("preserve_aspect mode requires uint8_0_255 or float32_0_1")
+            return
 
         # Validate crop bounds
         if not (0 <= self.crop_x0 < self.source_width):
@@ -273,16 +285,19 @@ def rescale_intrinsics_crop_resize(
 class CameraPreprocessor:
     """Preprocesses camera frames for policy input."""
 
-    def __init__(self, config: CameraPreprocessConfig, camera_name: str):
+    def __init__(self, config: CameraPreprocessConfig, camera_name: str,
+                 source_width: int | None = None, source_height: int | None = None):
         self.config = config
         self.camera_name = camera_name
+        self.source_width = source_width or config.source_width
+        self.source_height = source_height or config.source_height
         self.logger = logging.getLogger(__name__)
 
         # Load calibration if undistort enabled
         self.calibration = None
         self.effective_K = None
         if config.undistort == "opencv":
-            self.calibration = load_calibration(config.calibration_path, config.source_width, config.source_height)
+            self.calibration = load_calibration(config.calibration_path, self.source_width, self.source_height)
             self.logger.info(f"[{camera_name}] Loaded calibration from {config.calibration_path}")
             self.logger.info(f"[{camera_name}] K = {self.calibration['K']}")
             self.logger.info(f"[{camera_name}] D = {self.calibration['D']}")
@@ -318,12 +333,22 @@ class CameraPreprocessor:
             Preprocessed frame at target resolution with target color order and value range
         """
         # 1. Validate raw shape
-        expected_shape = (self.config.source_height, self.config.source_width, 3)
+        expected_shape = (self.source_height, self.source_width, 3)
         if frame.shape != expected_shape:
             raise ValueError(
                 f"[{self.camera_name}] Raw frame shape {frame.shape} != expected {expected_shape}. "
                 f"Camera driver may be resizing silently."
             )
+
+        # SmolVLA's own resize_with_pad preserves the source aspect ratio.
+        # Do not crop or resize camera frames in this mode.
+        if self.config.preserve_aspect:
+            frame = convert_color_order(frame, self.config.target_color_order, source_color_order)
+            frame = convert_value_range(
+                frame, self.config.target_value_range,
+                self.config.imagenet_mean, self.config.imagenet_std
+            )
+            return frame
 
         # 2. Undistortion (on full frame, before crop)
         if self.config.undistort == "opencv":
@@ -376,6 +401,14 @@ class CameraPreprocessor:
 
     def create_startup_check_image(self, raw_frame: np.ndarray) -> np.ndarray:
         """Create side-by-side visualization: raw | crop | preprocessed."""
+        if self.config.preserve_aspect:
+            processed = self.preprocess(raw_frame)
+            if processed.dtype == np.float32:
+                processed = (processed.clip(0, 1) * 255).astype(np.uint8)
+            if self.config.target_color_order == "RGB":
+                processed = cv2.cvtColor(processed, cv2.COLOR_RGB2BGR)
+            return np.concatenate([raw_frame, processed], axis=1)
+
         # Undistort if needed
         if self.config.undistort == "opencv":
             undistorted, _ = undistort_frame(
@@ -401,17 +434,20 @@ class CameraPreprocessor:
         h = raw_frame.shape[0]
         # raw_with_rect is already at h
         cropped_resized = cv2.resize(cropped, (int(cropped.shape[1] * h / cropped.shape[0]), h))
-        # preprocessed needs to be converted to uint8 for visualization
+        # Convert the policy input back to displayable BGR without changing its colors.
         preprocessed = self.preprocess(raw_frame)
-        if preprocessed.dtype != np.uint8:
-            if preprocessed.max() <= 1.0:
-                vis_preprocessed = (preprocessed * 255).clip(0, 255).astype(np.uint8)
-            elif preprocessed.min() >= -1.0 and preprocessed.max() <= 1.0:
-                vis_preprocessed = ((preprocessed + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
-            else:
-                vis_preprocessed = ((preprocessed - preprocessed.min()) / (preprocessed.max() - preprocessed.min() + 1e-8) * 255).astype(np.uint8)
-        else:
-            vis_preprocessed = preprocessed
+        if self.config.target_value_range == "imagenet_norm":
+            mean = np.asarray(self.config.imagenet_mean, dtype=np.float32).reshape(1, 1, 3)
+            std = np.asarray(self.config.imagenet_std, dtype=np.float32).reshape(1, 1, 3)
+            vis_preprocessed = ((preprocessed * std + mean).clip(0, 1) * 255).astype(np.uint8)
+        elif self.config.target_value_range == "float32_neg1_1":
+            vis_preprocessed = (((preprocessed + 1.0) * 127.5).clip(0, 255)).astype(np.uint8)
+        elif self.config.target_value_range == "float32_0_1":
+            vis_preprocessed = (preprocessed.clip(0, 1) * 255).astype(np.uint8)
+        else:  # uint8_0_255
+            vis_preprocessed = preprocessed.astype(np.uint8, copy=True)
+        if self.config.target_color_order == "RGB":
+            vis_preprocessed = cv2.cvtColor(vis_preprocessed, cv2.COLOR_RGB2BGR)
         vis_preprocessed = cv2.resize(vis_preprocessed, (int(vis_preprocessed.shape[1] * h / vis_preprocessed.shape[0]), h))
 
         # Concatenate horizontally

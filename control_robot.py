@@ -93,16 +93,15 @@ import yaml
 
 # LeRobot imports
 from lerobot.configs.policies import PreTrainedConfig
-from lerobot.datasets import LeRobotDatasetMetadata
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.policies.factory import get_policy_class, make_policy
-from lerobot.processor.factory import load_pretrained_policy_processors
+from lerobot.policies.factory import get_policy_class, make_pre_post_processors
 from lerobot.robots.so_follower.so_follower import SO101Follower
-from lerobot.robots.so_follower.config_so_follower import SOFollowerRobotConfig
+from lerobot.robots.so_follower.config_so_follower import SO101FollowerConfig
 from lerobot.cameras import make_cameras_from_configs
 
 # Camera preprocessing
 from camera_preprocess import CameraPreprocessConfig, CameraPreprocessor, parse_config as parse_camera_preprocess_config
+from joint_coordinates import JointCoordinates
 
 # ============================================================================
 # CONFIG DATACLASSES
@@ -115,11 +114,13 @@ class RobotConfig:
     id: str = "so101"
     home_pose: list[float] = field(default_factory=list)  # radians, 6 joints
     joint_limits: list[tuple[float, float]] = field(default_factory=list)  # radians, 6 joints
-    max_joint_velocity: list[float] = field(default_factory=list)  # rad/s, 6 joints
+    max_joint_velocity: list[float] = field(default_factory=list)  # arm rad/s; gripper raw units/s
     gripper_range: tuple[float, float] = (0.0, 100.0)  # raw command units (open, close)
+    gripper_policy_range: tuple[float, float] = (0.8, -0.02)  # learned units (open, closed), radians
     action_space: str = "joint_position"
     action_units: str = "rad"
     calibration_dir: str | None = None  # Optional: custom calibration directory (overrides default HF cache)
+    coordinate_profile: str | None = None
 
 @dataclass
 class CameraConfigData:
@@ -130,12 +131,15 @@ class CameraConfigData:
     width: int = 480
     height: int = 360
     fps: int = 10
+    fourcc: str | None = None
+    backend: int = 0
     calibration_file: str | None = None  # Optional: camera calibration file (K, distortion, size_wh)
 
 @dataclass
 class PolicyConfig:
     path: str
     device: str = "cuda"
+    vlm_path: str | None = None
     chunk_size: int | None = None
     n_action_steps: int | None = None
     temporal_ensemble_coeff: float | None = None
@@ -143,7 +147,7 @@ class PolicyConfig:
 @dataclass
 class SafetyConfig:
     workspace_bounds: dict[str, list[float]] | None = None  # e.g., {"joint": [[min, max]*6]} or {"ee": [[x,y,z,roll,pitch,yaw]*2]}
-    max_action_delta: list[float] = field(default_factory=list)  # per joint, rad
+    max_action_delta: list[float] = field(default_factory=list)  # arm radians; gripper raw units
     inference_timeout_s: float = 1.0
     camera_stale_timeout_s: float = 0.5
     estop_key: str = "space"
@@ -224,6 +228,19 @@ def parse_config(config: dict) -> AppConfig:
     episode_cfg = config['episode']
     logging_cfg = config['logging']
 
+    gripper_raw = robot_cfg['gripper_range']
+    gripper_policy = robot_cfg.get('gripper_policy_range', (0.8, -0.02))
+    for key, values in (("home_pose", robot_cfg['home_pose']),
+                        ("joint_limits", robot_cfg['joint_limits']),
+                        ("max_joint_velocity", robot_cfg['max_joint_velocity']),
+                        ("safety.max_action_delta", safety_cfg['max_action_delta'])):
+        if len(values) != 6:
+            raise ValueError(f"{key} must contain six joint values")
+    if len(gripper_raw) != 2 or len(gripper_policy) != 2 or gripper_raw[0] == gripper_raw[1] or gripper_policy[0] == gripper_policy[1]:
+        raise ValueError("gripper_range and gripper_policy_range must each contain distinct open/closed endpoints")
+    if config['control_hz'] <= 0:
+        raise ValueError("control_hz must be positive")
+
     # Parse camera preprocess config
     if camera_preprocess_cfg:
         camera_preprocess = parse_camera_preprocess_config(config)
@@ -239,15 +256,18 @@ def parse_config(config: dict) -> AppConfig:
             joint_limits=robot_cfg['joint_limits'],
             max_joint_velocity=robot_cfg['max_joint_velocity'],
             gripper_range=tuple(robot_cfg['gripper_range']),
+            gripper_policy_range=tuple(gripper_policy),
             action_space=robot_cfg['action_space'],
             action_units=robot_cfg['action_units'],
             calibration_dir=robot_cfg.get('calibration_dir'),
+            coordinate_profile=robot_cfg.get('coordinate_profile'),
         ),
         cameras=[CameraConfigData(**cam) for cam in cameras_cfg],
         camera_preprocess=camera_preprocess,
         policy=PolicyConfig(
             path=policy_cfg['path'],
             device=policy_cfg['device'],
+            vlm_path=policy_cfg.get('vlm_path'),
             chunk_size=policy_cfg.get('chunk_size'),
             n_action_steps=policy_cfg.get('n_action_steps'),
             temporal_ensemble_coeff=policy_cfg.get('temporal_ensemble_coeff'),
@@ -289,6 +309,14 @@ class SafetyWrapper:
         self.joint_limits = np.array(config.robot.joint_limits, dtype=np.float32)
         self.max_action_delta = np.array(config.safety.max_action_delta, dtype=np.float32)
         self.max_joint_velocity = np.array(config.robot.max_joint_velocity, dtype=np.float32)
+        # YAML stores gripper motion limits in the driver's 0..100 scale;
+        # safety checks operate in the learned policy coordinate (radians).
+        raw_span = abs(config.robot.gripper_range[1] - config.robot.gripper_range[0])
+        policy_span = abs(config.robot.gripper_policy_range[1] - config.robot.gripper_policy_range[0])
+        if raw_span == 0:
+            raise ValueError("gripper_range must have a non-zero span")
+        self.max_action_delta[-1] *= policy_span / raw_span
+        self.max_joint_velocity[-1] *= policy_span / raw_span
         self.control_hz = config.control_hz
         self.workspace_bounds = config.safety.workspace_bounds
         self.prev_action: np.ndarray | None = None
@@ -459,6 +487,9 @@ class PolicyRunner:
         self.policy = None
         self.preprocessor = None
         self.postprocessor = None
+        self.policy_type: str | None = None
+        self.policy_input_features: dict[str, Any] = {}
+        self.image_rename_map: dict[str, str] = {}
         self.chunk_queue: list[np.ndarray] = []
         self.chunk_idx = 0
         self.logger = logging.getLogger(__name__)
@@ -471,7 +502,27 @@ class PolicyRunner:
 
         # Load config from checkpoint
         policy_config = PreTrainedConfig.from_pretrained(checkpoint_path)
+        self.policy_type = policy_config.type
+        self.policy_input_features = dict(policy_config.input_features or {})
+        preprocessor_path = checkpoint_path / "policy_preprocessor.json"
+        if preprocessor_path.exists():
+            import json
+            with open(preprocessor_path, "r") as f:
+                preprocessor_config = json.load(f)
+            for step in preprocessor_config.get("steps", []):
+                if step.get("registry_name") == "rename_observations_processor":
+                    self.image_rename_map = step.get("config", {}).get("rename_map", {})
+                    break
         policy_config.device = self.config.policy.device
+        preprocessor_overrides = None
+        if policy_config.type == "smolvla" and self.config.policy.vlm_path:
+            vlm_path = Path(self.config.policy.vlm_path).expanduser()
+            if not vlm_path.exists():
+                raise FileNotFoundError(f"SmolVLA VLM/tokenizer path not found: {vlm_path}")
+            policy_config.vlm_model_name = str(vlm_path)
+            preprocessor_overrides = {
+                "tokenizer_processor": {"tokenizer_name": str(vlm_path)}
+            }
 
         # Override inference params if provided in config
         if self.config.policy.chunk_size is not None:
@@ -484,13 +535,15 @@ class PolicyRunner:
         # Sync back to config for use in get_next_action
         self.config.policy.chunk_size = policy_config.chunk_size
         self.config.policy.n_action_steps = policy_config.n_action_steps
-        self.config.policy.temporal_ensemble_coeff = policy_config.temporal_ensemble_coeff
+        self.config.policy.temporal_ensemble_coeff = getattr(policy_config, "temporal_ensemble_coeff", None)
 
         # Load preprocessor and postprocessor
-        self.preprocessor, self.postprocessor = load_pretrained_policy_processors(
-            pretrained_path=checkpoint_path,
+        self.preprocessor, self.postprocessor = make_pre_post_processors(
+            policy_cfg=policy_config,
+            pretrained_path=str(checkpoint_path),
             preprocessor_config_filename="policy_preprocessor.json",
             postprocessor_config_filename="policy_postprocessor.json",
+            preprocessor_overrides=preprocessor_overrides,
         )
 
         # Extract joint names from preprocessor config (state feature names)
@@ -508,6 +561,33 @@ class PolicyRunner:
         self.logger.info(f"Loaded policy from {checkpoint_path}")
         self.logger.info(f"  chunk_size: {policy_config.chunk_size}")
         self.logger.info(f"  n_action_steps: {policy_config.n_action_steps}")
+        if self.policy_type == "smolvla":
+            expected_images = [k for k, v in self.policy_input_features.items() if getattr(v, "type", None) == "VISUAL"]
+            self.logger.info("  SmolVLA image features: %s", expected_images)
+            self.logger.info("  SmolVLA input rename map: %s", self.image_rename_map)
+
+    def build_observation(self, state: np.ndarray, camera_frames: dict[str, np.ndarray]) -> dict:
+        """Build policy inputs from configured camera names and model metadata."""
+        obs: dict[str, Any] = {"observation.state": state}
+        for cam_cfg in self.config.cameras:
+            frame = camera_frames.get(cam_cfg.name)
+            if frame is None:
+                raise ValueError(f"Missing camera frame for {cam_cfg.name}")
+            image = np.transpose(frame, (2, 0, 1)) if frame.ndim == 3 and frame.shape[2] == 3 else frame
+            source_key = f"observation.images.{cam_cfg.name}"
+            if self.policy_type == "smolvla":
+                target_key = self.image_rename_map.get(source_key, source_key)
+                if target_key not in self.policy_input_features:
+                    raise ValueError(
+                        f"Camera {cam_cfg.name} maps to {target_key}, which is not an image input in this checkpoint."
+                    )
+            obs[source_key] = image
+
+        if self.policy_type == "smolvla":
+            if not any(k.startswith("observation.images.") for k in obs):
+                raise ValueError("SmolVLA requires at least one camera image")
+            obs["task"] = self.config.task_string
+        return obs
 
     def _extract_joint_names(self, checkpoint_path: Path):
         """Extract joint names from preprocessor config or dataset stats."""
@@ -541,6 +621,17 @@ class PolicyRunner:
                 joint_names = features['observation.state']['names']
                 self.joint_names = [name.replace('.pos', '') for name in joint_names]
                 self.logger.info(f"Extracted joint names from dataset_meta.json: {self.joint_names}")
+                return
+
+        # SmolVLA SO-101 checkpoints can store the ordered joints in their deployment contract.
+        contract_path = checkpoint_path / "so101_policy_contract.json"
+        if contract_path.exists():
+            with open(contract_path, "r") as f:
+                contract = json.load(f)
+            names = contract.get("state", {}).get("names")
+            if names and len(names) == 6:
+                self.joint_names = [name.replace(".pos", "") for name in names]
+                self.logger.info("Extracted joint names from so101_policy_contract.json: %s", self.joint_names)
                 return
         
         # Third try: look for stats.json which may have feature names
@@ -615,27 +706,44 @@ class RobotController:
         self.logger = logging.getLogger(__name__)
         # Joint names in order matching policy state vector
         self.joint_names = joint_names or ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+        self.coordinates = JointCoordinates(config.robot.coordinate_profile, self.joint_names) if config.robot.coordinate_profile else None
+        if self.coordinates:
+            raw_endpoints = np.asarray(config.robot.gripper_range)
+            expected_endpoints = raw_endpoints * self.coordinates.scale[-1] + self.coordinates.offset[-1]
+            if not np.allclose(expected_endpoints, config.robot.gripper_policy_range, atol=1e-10, rtol=0):
+                raise ValueError("Gripper endpoints disagree with coordinate profile")
         # Thread lock for serial bus access
         self._send_lock = threading.Lock()
 
     def connect(self):
         """Connect to robot and cameras."""
         from pathlib import Path
-        robot_cfg = SOFollowerRobotConfig(
+        robot_cfg = SO101FollowerConfig(
             port=self.config.robot.port,
             id=self.config.robot.id,
             cameras={},  # We'll handle cameras separately
-            use_degrees=False,  # We work in radians
+            # LeRobot reports the five arm joints in degrees in this mode;
+            # conversion to the policy's radians is centralized below.
+            use_degrees=True,
             calibration_dir=Path(self.config.robot.calibration_dir) if self.config.robot.calibration_dir else None,
         )
         self.robot = SO101Follower(robot_cfg)
-        self.robot.connect(calibrate=True)
+        if self.coordinates:
+            self.coordinates.validate_calibration(self.robot.calibration)
+            self.robot.bus.connect()
+            try:
+                if not self.robot.bus.is_calibrated:
+                    raise ValueError("Motor calibration differs from training profile; refusing automatic recalibration")
+            finally:
+                self.robot.bus.disconnect(disable_torque=False)
+        self.robot.connect(calibrate=self.coordinates is None)
         self.logger.info(f"Connected to robot: {self.robot}")
 
     def disconnect(self):
         """Disconnect from robot."""
         if self.robot:
-            self.robot.disconnect()
+            if self.robot.is_connected:
+                self.robot.disconnect()
             self.robot = None
         self.logger.info("Disconnected from robot")
 
@@ -643,52 +751,126 @@ class RobotController:
         """Get current robot observation."""
         if not self.robot:
             raise RuntimeError("Robot not connected")
-        return self.robot.get_observation()
+        obs = self.robot.get_observation()
+        if self.coordinates:
+            return self.coordinates.convert_dict(obs)
+        converted = dict(obs)
+        for name in self.joint_names:
+            key = f"{name}.pos"
+            if key not in converted:
+                continue
+            value = float(converted[key])
+            if name == "gripper":
+                raw_open, raw_closed = self.config.robot.gripper_range
+                policy_open, policy_closed = self.config.robot.gripper_policy_range
+                if raw_open == raw_closed:
+                    raise ValueError("gripper_range open and closed values must differ")
+                converted[key] = policy_open + (value - raw_open) * (policy_closed - policy_open) / (raw_closed - raw_open)
+            else:
+                converted[key] = float(np.deg2rad(value))
+        return converted
+
+    def _policy_to_motor_action(self, action_dict: dict) -> dict:
+        """Convert policy radians and learned gripper position to LeRobot units."""
+        if self.coordinates:
+            return self.coordinates.convert_dict(action_dict, to_driver=True)
+        converted = dict(action_dict)
+        for name in self.joint_names:
+            key = f"{name}.pos"
+            if key not in converted:
+                continue
+            value = float(converted[key])
+            if name == "gripper":
+                raw_open, raw_closed = self.config.robot.gripper_range
+                policy_open, policy_closed = self.config.robot.gripper_policy_range
+                if policy_open == policy_closed:
+                    raise ValueError("gripper_policy_range open and closed values must differ")
+                fraction = (value - policy_open) / (policy_closed - policy_open)
+                converted[key] = raw_open + fraction * (raw_closed - raw_open)
+            else:
+                converted[key] = float(np.rad2deg(value))
+        return converted
 
     def send_action(self, action: np.ndarray) -> RobotAction:
         """Send action to robot. Returns action actually sent. Thread-safe."""
         if not self.robot:
             raise RuntimeError("Robot not connected")
 
-        # Convert action array to dict format expected by robot
-        action_dict = {}
-        for i, name in enumerate(self.joint_names):
-            val = float(action[i])
-            # Convert gripper from normalized [0,1] (training) to raw [0,100] (robot)
-            if name == "gripper":
-                val = np.clip(val, 0.0, 1.0) * 100.0
-            action_dict[f"{name}.pos"] = val
-        
-        with self._send_lock:
-            return self.robot.send_action(action_dict)
+        action_dict = {f"{name}.pos": float(action[i]) for i, name in enumerate(self.joint_names)}
+        return self._send_action_dict(action_dict)
 
     def _send_action_dict(self, action_dict: dict) -> RobotAction:
         """Low-level send action dict directly (thread-safe). Used by watchdog."""
         if not self.robot:
             raise RuntimeError("Robot not connected")
+        motor_action = self._policy_to_motor_action(action_dict)
         with self._send_lock:
-            return self.robot.send_action(action_dict)
+            return self.robot.send_action(motor_action)
 
-    def move_to_home(self):
-        """Move robot to home pose slowly."""
+    def move_to_home(self, *, max_displacement_rad: float = 0.35, speed_scale: float = 0.2):
+        """Gently align to home only when already nearby; returns measured final error."""
         if not self.robot:
-            return
-        home_action = np.array(self.config.robot.home_pose, dtype=np.float32)
-        action_dict = {f"{name}.pos": float(home_action[i]) for i, name in enumerate(self.joint_names)}
-        self.robot.send_action(action_dict)
-        self.logger.info("Moved to home pose")
+            raise RuntimeError("Robot not connected")
+        if not 0 < speed_scale <= 1:
+            raise ValueError("speed_scale must be in (0, 1]")
+        target = np.asarray(self.config.robot.home_pose, dtype=float)
+        limits = np.asarray(self.config.robot.joint_limits, dtype=float)
+        if target.shape != (len(self.joint_names),) or limits.shape != (len(self.joint_names), 2):
+            raise ValueError("home_pose and joint_limits must match the six configured joints")
+        if not np.isfinite(target).all() or np.any(target < limits[:, 0]) or np.any(target > limits[:, 1]):
+            raise ValueError("Configured home pose is non-finite or outside configured joint limits")
+        obs = self.get_observation()
+        start = np.asarray([obs[f"{name}.pos"] for name in self.joint_names], dtype=float)
+        if not np.isfinite(start).all():
+            raise ValueError("Robot returned a non-finite joint position")
+        displacement = np.abs(target - start)
+        # A home move is only a local alignment. Large repositioning must be
+        # done under direct supervision because a joint-linear path can collide.
+        arm_far = np.flatnonzero(displacement[:5] > max_displacement_rad)
+        if len(arm_far):
+            details = [
+                f"{self.joint_names[i]} current={start[i]:.3f} rad, target={target[i]:.3f} rad, "
+                f"delta={target[i] - start[i]:+.3f} rad ({np.degrees(target[i] - start[i]):+.1f} deg)"
+                for i in arm_far
+            ]
+            raise RuntimeError("Robot is too far from home for automatic alignment (" + "; ".join(details) + "); reposition it manually under supervision")
+        if displacement[5] > 0.1:
+            raise RuntimeError("Gripper is too far from home for automatic alignment; reposition it manually under supervision")
+        dt = 1.0 / self.config.control_hz
+        velocity = np.asarray(self.config.robot.max_joint_velocity, dtype=float).copy()
+        delta_limits = np.asarray(self.config.safety.max_action_delta, dtype=float).copy()
+        if velocity.shape != target.shape or delta_limits.shape != target.shape:
+            raise ValueError("max_joint_velocity and max_action_delta must have six entries")
+        raw_span = abs(self.config.robot.gripper_range[1] - self.config.robot.gripper_range[0])
+        policy_span = abs(self.config.robot.gripper_policy_range[1] - self.config.robot.gripper_policy_range[0])
+        if raw_span == 0:
+            raise ValueError("gripper_range must have a non-zero span")
+        velocity[5] *= policy_span / raw_span
+        delta_limits[5] *= policy_span / raw_span
+        max_step = np.minimum(velocity * speed_scale * dt, delta_limits)
+        max_step = np.maximum(max_step, 1e-6)
+        steps = max(1, int(np.max(np.ceil(displacement / max_step))))
+        self.logger.info("Auto-home local alignment: %d steps at %.1f Hz", steps, self.config.control_hz)
+        for step in range(1, steps + 1):
+            pose = start + (target - start) * (step / steps)
+            self._send_action_dict({f"{name}.pos": float(pose[i]) for i, name in enumerate(self.joint_names)})
+            time.sleep(dt)
+        final = self.get_observation()
+        error = np.asarray([final[f"{name}.pos"] for name in self.joint_names]) - target
+        self.logger.info("Auto-home finished; absolute joint errors (rad/policy units): %s", np.round(np.abs(error), 3).tolist())
+        return error
 
     def open_gripper(self):
-        """Open gripper to configured open position (normalized, will be converted to raw)."""
+        """Open gripper at the configured learned-coordinate endpoint."""
         if not self.robot:
             return
-        open_pos = self.config.robot.gripper_range[0]  # normalized [0,1]
+        open_pos = self.config.robot.gripper_policy_range[0]
         # Keep other joints at current position, only change gripper
         current_obs = self.get_observation()
         action_dict = {}
         for name in self.joint_names:
             if name == "gripper":
-                action_dict[f"{name}.pos"] = open_pos * 100.0  # Convert to raw
+                action_dict[f"{name}.pos"] = open_pos
             else:
                 action_dict[f"{name}.pos"] = current_obs.get(f"{name}.pos", 0.0)
         self._send_action_dict(action_dict)
@@ -716,27 +898,12 @@ class RobotController:
             action_dict = {f"{name}.pos": float(self.config.robot.home_pose[i]) for i, name in enumerate(self.joint_names)}
         self._send_action_dict(action_dict)
 
-    def open_gripper(self):
-        """Open gripper to configured open position (normalized, will be converted to raw)."""
-        if not self.robot:
-            return
-        open_pos = self.config.robot.gripper_range[0]  # normalized [0,1]
-        # Keep other joints at current position, only change gripper
-        current_obs = self.get_observation()
-        action_dict = {}
-        for name in self.joint_names:
-            if name == "gripper":
-                action_dict[f"{name}.pos"] = open_pos * 100.0  # Convert to raw
-            else:
-                action_dict[f"{name}.pos"] = current_obs.get(f"{name}.pos", 0.0)
-        self._send_action_dict(action_dict)
-
     def _open_gripper_now(self):
         """Emergency open gripper without reading other joints (for watchdog)."""
         if not self.robot:
             return
-        open_pos = self.config.robot.gripper_range[0]  # normalized [0,1]
-        action_dict = {f"{name}.pos": (open_pos * 100.0 if name == "gripper" else 0.0) for name in self.joint_names}
+        open_pos = self.config.robot.gripper_policy_range[0]
+        action_dict = {f"{name}.pos": (open_pos if name == "gripper" else 0.0) for name in self.joint_names}
         # Try to fill in other joints from current obs
         try:
             current_obs = self.get_observation()
@@ -776,10 +943,12 @@ class RobotController:
             return False
         obs = self.get_observation()
         current = obs.get("gripper.pos", 0.0)
-        target = self.config.robot.gripper_range[0]  # normalized [0,1]
-        # Robot returns raw [0,100], config is normalized [0,1]
-        if abs(current - target * 100.0) > 5.0:  # 5 raw unit tolerance
-            self.logger.warning(f"Gripper not open: current={current:.1f}, target={target*100:.1f}")
+        target = self.config.robot.gripper_policy_range[0]
+        raw_span = abs(self.config.robot.gripper_range[1] - self.config.robot.gripper_range[0])
+        policy_span = abs(self.config.robot.gripper_policy_range[1] - self.config.robot.gripper_policy_range[0])
+        tolerance = 5.0 * policy_span / raw_span
+        if abs(current - target) > tolerance:
+            self.logger.warning(f"Gripper not open: current={current:.3f}, target={target:.3f} rad")
             return False
         return True
 
@@ -807,19 +976,31 @@ class CameraManager:
         from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig
         
         for cam_cfg in self.config.cameras:
+            capture_width = cam_cfg.width if cp_config.preserve_aspect else cp_config.source_width
+            capture_height = cam_cfg.height if cp_config.preserve_aspect else cp_config.source_height
             if cam_cfg.type == "opencv":
+                # On Linux, LeRobot's camera discovery returns /dev/videoN paths.
+                # Numeric OpenCV indices do not reliably match those device numbers.
+                camera_id = cam_cfg.index if cam_cfg.index is not None else cam_cfg.serial
+                if isinstance(camera_id, int) and sys.platform.startswith("linux"):
+                    camera_id = f"/dev/video{camera_id}"
                 cam_config = OpenCVCameraConfig(
-                    index_or_path=cam_cfg.index if cam_cfg.index is not None else cam_cfg.serial,
+                    index_or_path=camera_id,
                     fps=cam_cfg.fps,
-                    width=cp_config.source_width,
-                    height=cp_config.source_height,
+                    width=capture_width,
+                    height=capture_height,
+                    # CameraPreprocessor expects OpenCV-native BGR input and converts it
+                    # to the configured target order (RGB for this policy).
+                    color_mode="bgr",
+                    fourcc=cam_cfg.fourcc,
+                    backend=cam_cfg.backend,
                 )
             elif cam_cfg.type == "intelrealsense":
                 cam_config = RealSenseCameraConfig(
                     serial_number_or_name=cam_cfg.serial if cam_cfg.serial is not None else str(cam_cfg.index),
                     fps=cam_cfg.fps,
-                    width=cp_config.source_width,
-                    height=cp_config.source_height,
+                    width=capture_width,
+                    height=capture_height,
                 )
             else:
                 raise ValueError(f"Unsupported camera type: {cam_cfg.type}. Supported: opencv, intelrealsense")
@@ -833,7 +1014,11 @@ class CameraManager:
 
         # Initialize preprocessors
         for cam_cfg in self.config.cameras:
-            self.preprocessors[cam_cfg.name] = CameraPreprocessor(cp_config, cam_cfg.name)
+            source_width = cam_cfg.width if cp_config.preserve_aspect else cp_config.source_width
+            source_height = cam_cfg.height if cp_config.preserve_aspect else cp_config.source_height
+            self.preprocessors[cam_cfg.name] = CameraPreprocessor(
+                cp_config, cam_cfg.name, source_width=source_width, source_height=source_height
+            )
             self.logger.info(f"Initialized preprocessor for {cam_cfg.name}: "
                            f"{cp_config.source_width}x{cp_config.source_height} -> "
                            f"{cp_config.target_width}x{cp_config.target_height} "
@@ -842,7 +1027,8 @@ class CameraManager:
     def disconnect(self):
         """Disconnect all cameras."""
         for name, cam in self.cameras.items():
-            cam.disconnect()
+            if cam.is_connected:
+                cam.disconnect()
         self.cameras = {}
         self.preprocessors = {}
         self.logger.info("Disconnected all cameras")
@@ -853,7 +1039,7 @@ class CameraManager:
         timestamps = {}
         now = time.time()
         for name, cam in self.cameras.items():
-            frame = cam.read_latest()
+            frame = cam.async_read()
             if frame is not None:
                 raw_frames[name] = frame
                 timestamps[name] = now
@@ -881,7 +1067,7 @@ class CameraManager:
         timestamps = {}
         now = time.time()
         for name, cam in self.cameras.items():
-            frame = cam.read_latest()
+            frame = cam.async_read()
             if frame is not None:
                 frames[name] = frame
                 timestamps[name] = now
@@ -905,8 +1091,11 @@ class CameraManager:
                 return False
             # Check shape matches config source resolution
             cp_config = self.config.camera_preprocess
-            if frame.shape[:2] != (cp_config.source_height, cp_config.source_width):
-                self.logger.error(f"Camera {name}: shape mismatch: expected ({cp_config.source_height},{cp_config.source_width}), got {frame.shape[:2]}")
+            cam_cfg = next(c for c in self.config.cameras if c.name == name)
+            expected_shape = ((cam_cfg.height, cam_cfg.width) if cp_config.preserve_aspect
+                              else (cp_config.source_height, cp_config.source_width))
+            if frame.shape[:2] != expected_shape:
+                self.logger.error(f"Camera {name}: shape mismatch: expected {expected_shape}, got {frame.shape[:2]}")
                 return False
         return True
 
@@ -949,12 +1138,21 @@ class EpisodeLogger:
     def _init_video_writers(self):
         """Initialize video writers for each camera at target resolution."""
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        cp_config = self.config.camera_preprocess
         for cam_cfg in self.config.cameras:
             path = self.log_dir / f"{cam_cfg.name}.mp4"
-            self.video_writers[cam_cfg.name] = cv2.VideoWriter(
-                str(path), fourcc, self.config.control_hz, (cp_config.target_width, cp_config.target_height)
+            cp_config = self.config.camera_preprocess
+            frame_width = cam_cfg.width if cp_config.preserve_aspect else cp_config.target_width
+            frame_height = cam_cfg.height if cp_config.preserve_aspect else cp_config.target_height
+            writer = cv2.VideoWriter(
+                str(path), fourcc, self.config.control_hz, (frame_width, frame_height)
             )
+            if not writer.isOpened():
+                writer.release()
+                for opened_writer in self.video_writers.values():
+                    opened_writer.release()
+                raise RuntimeError(f"Could not open video writer for {cam_cfg.name}: {path}")
+            self.video_writers[cam_cfg.name] = writer
+            self.logger.info(f"Recording {cam_cfg.name} video to {path}")
 
     def log_step(self, step: int, obs: dict, raw_action: np.ndarray,
                  denorm_action: np.ndarray, clamped_action: np.ndarray,
@@ -1005,7 +1203,8 @@ class EpisodeLogger:
                         frame = frame.clip(0, 1)
                     # uint8_0_255 needs no conversion
                     
-                    frame = (frame * 255).clip(0, 255).astype(np.uint8)
+                    if frame.dtype != np.uint8:
+                        frame = (frame * 255).clip(0, 255).astype(np.uint8)
                     
                     # RGB to BGR for OpenCV
                     if frame.shape[2] == 3:
@@ -1058,6 +1257,16 @@ class ScaledExecutor(Executor):
     def __init__(self, config: AppConfig, robot: RobotController):
         super().__init__(config, robot)
         self.scale = config.action_scale
+        self.last_action: np.ndarray | None = None
+        max_delta = np.asarray(config.safety.max_action_delta, dtype=np.float32).copy()
+        max_velocity = np.asarray(config.robot.max_joint_velocity, dtype=np.float32).copy()
+        raw_gripper_span = abs(config.robot.gripper_range[1] - config.robot.gripper_range[0])
+        policy_gripper_span = abs(config.robot.gripper_policy_range[1] - config.robot.gripper_policy_range[0])
+        if raw_gripper_span == 0:
+            raise ValueError("gripper_range must have a non-zero span")
+        max_delta[-1] *= policy_gripper_span / raw_gripper_span
+        max_velocity[-1] *= policy_gripper_span / raw_gripper_span
+        self.max_step = np.minimum(max_delta, max_velocity / config.control_hz)
 
     def execute(self, action: np.ndarray, prev_action: np.ndarray | None = None) -> RobotAction | None:
         # Apply scale to delta from previous commanded position (not re-reading robot)
@@ -1068,9 +1277,12 @@ class ScaledExecutor(Executor):
             current_obs = self.robot.get_observation()
             current_pos = np.array([current_obs.get(f"{name}.pos", 0.0) for name in self.robot.joint_names])
         delta = action - current_pos
-        scaled_action = current_pos + delta * self.scale
+        scaled_delta = np.clip(delta * self.scale, -self.max_step, self.max_step)
+        scaled_action = current_pos + scaled_delta
         logging.getLogger(__name__).info(f"[SCALED {self.scale}] Sending action: {scaled_action}")
-        return self.robot.send_action(scaled_action)
+        sent = self.robot.send_action(scaled_action)
+        self.last_action = scaled_action.copy()
+        return sent
 
 
 class FullExecutor(Executor):
@@ -1189,11 +1401,12 @@ def run_control_loop(
     control_dt = 1.0 / config.control_hz
     policy_runner.reset_chunk_queue()
 
-    # Track loop overruns as cumulative overrun time (seconds)
-    # Abort if cumulative overrun exceeds max_loop_overruns * control_dt
-    max_cumulative_overrun_s = config.safety.max_loop_overruns * control_dt
-    cumulative_overrun_s = 0.0
-    prev_action = None
+    # Treat max_loop_overruns as a consecutive-overrun limit. A permanent
+    # sum of every small miss would eventually stop any long-running episode,
+    # even when individual cycles recover and continue normally.
+    consecutive_loop_overruns = 0
+    initial_obs = robot.get_observation()
+    prev_action = np.asarray([initial_obs[f"{name}.pos"] for name in policy_runner.joint_names], dtype=float)
 
     for step in range(config.episode.max_steps):
         loop_start = time.time()
@@ -1223,15 +1436,7 @@ def run_control_loop(
         
         joint_names = policy_runner.joint_names
         state_vec = np.array([robot_obs.get(f"{name}.pos", 0.0) for name in joint_names], dtype=np.float32)
-        obs = {"observation.state": state_vec}
-        for cam_name in [c.name for c in config.cameras]:
-            if cam_name in camera_frames:
-                frame = camera_frames[cam_name]
-                # Frame is already preprocessed at target resolution in HWC format
-                # Just transpose to CHW for policy preprocessor
-                if frame.ndim == 3 and frame.shape[2] == 3:
-                    frame = np.transpose(frame, (2, 0, 1))
-                obs[f"observation.images.{cam_name}"] = frame
+        obs = policy_runner.build_observation(state_vec, camera_frames)
 
         # 5. Validate observation shapes
         val_flags = policy_runner.preprocessor.transform_features({
@@ -1296,11 +1501,16 @@ def run_control_loop(
 
         if loop_elapsed > control_dt:
             overrun_s = loop_elapsed - control_dt
-            cumulative_overrun_s += overrun_s
+            consecutive_loop_overruns += 1
             safety_flags.append("loop_overrun")
-            if cumulative_overrun_s >= max_cumulative_overrun_s:
-                logging.getLogger(__name__).error(f"Cumulative loop overrun exceeded budget: {cumulative_overrun_s:.3f}s > {max_cumulative_overrun_s:.3f}s")
+            if consecutive_loop_overruns >= config.safety.max_loop_overruns and config.mode != "dry_run":
+                logging.getLogger(__name__).error(
+                    f"Loop overrun persisted for {consecutive_loop_overruns} consecutive cycles "
+                    f"(latest overrun {overrun_s:.3f}s; target period {control_dt:.3f}s)"
+                )
                 return False
+        else:
+            consecutive_loop_overruns = 0
 
         logger.log_step(
             step=step,
@@ -1315,7 +1525,10 @@ def run_control_loop(
             joint_state=joint_state,
         )
 
-        prev_action = clamped_action.copy()
+        if isinstance(executor, ScaledExecutor) and executor.last_action is not None:
+            prev_action = executor.last_action.copy()
+        else:
+            prev_action = clamped_action.copy()
 
         # Rate limiting
         sleep_time = control_dt - loop_elapsed
@@ -1360,33 +1573,37 @@ def run_startup_checks(config: AppConfig, robot: RobotController, cameras: Camer
         logger.error("Failed to create startup check images!")
         return False
 
-    # Dummy inference
-    logger.info("Running dummy inference...")
+    # Warm up the model before enforcing the per-step inference deadline. The
+    # first GPU call may include CUDA/context initialization and be much slower.
+    logger.info("Warming up model inference...")
     joint_names = policy_runner.joint_names
     robot_obs = robot.get_observation()
     state_vec = np.array([robot_obs.get(f"{name}.pos", 0.0) for name in joint_names], dtype=np.float32)
     camera_frames, _ = cameras.capture_frames()
-    obs = {"observation.state": state_vec}
-    for cam_name in [c.name for c in config.cameras]:
-        if cam_name in camera_frames:
-            frame = camera_frames[cam_name]
-            # Frame is already preprocessed at target resolution in HWC format
-            # Just transpose to CHW for policy preprocessor
-            if frame.ndim == 3 and frame.shape[2] == 3:
-                frame = np.transpose(frame, (2, 0, 1))
-            obs[f"observation.images.{cam_name}"] = frame
+    obs = policy_runner.build_observation(state_vec, camera_frames)
 
+    warmup_start = time.time()
+    try:
+        _ = policy_runner.infer(obs)
+    except Exception as e:
+        logger.error(f"Model warm-up inference failed: {e}")
+        return False
+    warmup_elapsed = time.time() - warmup_start
+    logger.info(f"Model warm-up completed in {warmup_elapsed*1000:.1f}ms")
+
+    # Clear warm-up actions, then measure a fresh inference against the runtime deadline.
+    policy_runner.reset_chunk_queue()
     inference_start = time.time()
     try:
         _ = policy_runner.infer(obs)
     except Exception as e:
-        logger.error(f"Dummy inference failed: {e}")
+        logger.error(f"Startup inference failed: {e}")
         return False
     inference_elapsed = time.time() - inference_start
-    logger.info(f"Dummy inference latency: {inference_elapsed*1000:.1f}ms")
+    logger.info(f"Steady-state startup inference latency: {inference_elapsed*1000:.1f}ms")
 
     if inference_elapsed > config.safety.inference_timeout_s:
-        logger.error(f"Inference too slow: {inference_elapsed:.3f}s > {config.safety.inference_timeout_s}s")
+        logger.error(f"Steady-state inference too slow: {inference_elapsed:.3f}s > {config.safety.inference_timeout_s}s")
         return False
 
     logger.info("All startup checks passed!")
@@ -1412,9 +1629,8 @@ Cameras: {[c.name for c in config.cameras]}
 Policy: {config.policy.path}
 Task: {config.task_string}
 
-PHYSICAL E-STOP REQUIRED: A hardware emergency stop button MUST be wired
-and tested before running this script. The software E-stop ({config.safety.estop_key} key)
-is a secondary measure only.
+Software E-stop: press {config.safety.estop_key} to stop policy execution.
+The emergency action holds the current pose and opens the gripper; it does not cut motor power.
 
 Joint Limits: {config.robot.joint_limits}
 Max Joint Velocity: {config.robot.max_joint_velocity}
@@ -1444,7 +1660,7 @@ def main():
     parser.add_argument("--log-dir", type=str, help="Override log directory")
     parser.add_argument("--replay-obs", type=str, help="Path to dataset for offline replay (dry_run only)")
     parser.add_argument("--check-only", action="store_true", help="Run startup checks only")
-    parser.add_argument("--auto-home", action="store_true", help="Auto-move to home pose (use with caution)")
+    parser.add_argument("--auto-home", action="store_true", help="Gently align to the configured home pose when already nearby")
 
     args = parser.parse_args()
 
@@ -1498,10 +1714,6 @@ def main():
     if args.replay_obs:
         logger.error("--replay-obs is not implemented. Remove this flag or implement replay functionality.")
         sys.exit(1)
-    if args.auto_home:
-        logger.error("--auto-home is not implemented. Remove this flag or implement auto-home functionality.")
-        sys.exit(1)
-
     try:
         config = parse_config(config_dict)
     except ValueError as e:
@@ -1521,12 +1733,21 @@ def main():
             logger.info("User declined confirmation, exiting")
             sys.exit(0)
 
+    if args.auto_home:
+        print("\nAUTO-HOME WILL MOVE THE FOLLOWER ARM at low speed, but only within 0.35 rad of the configured pose (0.10 rad for gripper).")
+        print(f"Target in policy radians: {config.robot.home_pose}")
+        print("Large repositioning is refused; place the arm near home manually first.")
+        if input("Type HOME to continue: ").strip() != "HOME":
+            logger.info("Auto-home declined, exiting")
+            sys.exit(0)
+
     # Initialize components
     cameras = CameraManager(config)
     safety = SafetyWrapper(config)
     policy_runner = PolicyRunner(config)
     robot = None  # Initialize to None for safe cleanup in finally block
     check_only = args.check_only  # Move outside try for finally access
+    episode_started = False
 
     try:
         # Connect cameras first (doesn't need joint names)
@@ -1543,6 +1764,9 @@ def main():
         # Connect hardware
         logger.info("Connecting to robot...")
         robot.connect()
+
+        if args.auto_home:
+            robot.move_to_home()
 
         # Run startup checks
         if not run_startup_checks(config, robot, cameras, policy_runner):
@@ -1566,6 +1790,7 @@ def main():
                 logger.info(f"Starting episode {episode_idx + 1}/{config.episode.num_episodes}")
 
                 episode_logger = EpisodeLogger(config, episode_idx)
+                episode_started = True
 
                 try:
                     success = run_control_loop(
@@ -1600,13 +1825,13 @@ def main():
         if 'estop' in locals():
             estop.stop()
         
-        # In dry_run mode, skip emergency_stop (which sends hold + open_gripper commands)
-        # to keep dry_run truly motion-free. For check-only, also skip to avoid unwanted motion.
-        if config.mode != "dry_run" and not check_only and robot is not None:
+        # A failed startup check has sent no policy commands. Avoid sending a
+        # hold/open-gripper action in that case; it can itself move the robot.
+        if config.mode != "dry_run" and episode_started and robot is not None:
             logger.info("Emergency stop cleanup...")
             robot.emergency_stop()
         elif robot is not None:
-            logger.info(f"Skipping emergency_stop in {config.mode} mode (check_only={check_only})")
+            logger.info(f"Skipping emergency_stop (mode={config.mode}, check_only={check_only}, episode_started={episode_started})")
         
         logger.info("Disconnecting cameras...")
         cameras.disconnect()

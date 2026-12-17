@@ -1,5 +1,4 @@
-# Example configuration for control_robot.py
-# REPLACE ALL "REPLACE_ME" VALUES WITH YOUR ACTUAL HARDWARE SETTINGS
+# ACT deployment configuration for the calibrated so101 follower
 # This config is for SO-101 follower arm with two cameras (main_cam, wrist_cam)
 
 robot:
@@ -7,36 +6,29 @@ robot:
   port: "/dev/ttyACM0"              # Serial port (e.g., "/dev/ttyUSB0" or "/dev/ttyACM0")
   id: "so101"                     # Robot ID for calibration files (must match calibration filename, e.g., so101.json)
   calibration_dir: null           # Optional: custom calibration directory (default: ~/.cache/huggingface/lerobot/calibration/robots/so_follower/)
-  # Home pose in RADIANS (6 joints: shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper)
-  # Measure these by moving robot to safe home position and reading joint positions
-  home_pose:
-    - 0.0      # shoulder_pan
-    - -1.57    # shoulder_lift (approx -90 deg)
-    - 1.57     # elbow_flex (approx 90 deg)
-    - -1.57    # wrist_flex
-    - 0.0      # wrist_roll
-    - 0.0      # gripper (open)
+  coordinate_profile: "configs/act_coordinate_profile.json"
+  # Same arm pose in URDF coordinates; gripper open as in ACT training.
+  home_pose: [0.07518296018233868, -1.7752487807385489, 1.4177447582038096, 1.2167436390563202, 0.1488328223068157, 0.8]
   # Joint limits in RADIANS (min, max) for each of 6 joints
   # Get these from motor specs or by moving to extremes
   joint_limits:
-    - [-3.14, 3.14]      # shoulder_pan: full rotation
-    - [-2.0, 0.5]        # shoulder_lift
-    - [-0.5, 3.14]       # elbow_flex
-    - [-3.14, 3.14]      # wrist_flex
-    - [-3.14, 3.14]      # wrist_roll
-    - [0.0, 100.0]       # gripper (0=open, 100=close in raw units)
-  # Max joint velocities in RAD/S (per joint)
-  # Set conservatively for safety; adjust based on motor specs
+    - [-2.9804270398176613, 3.299572960182339]
+    - [-1.9731487807385488, 0.5268512192614512]
+    - [-0.7255502417961903, 2.91444975820381]
+    - [-3.2926683609436798, 2.9873316390563205]
+    - [-3.1407671776931845, 3.1392328223068158]
+    - [-0.09819874472759305, 0.8]
+  # Max joint velocities: arm joints in rad/s, gripper in raw percentage points/s
   max_joint_velocity:
-    - 3.14     # shoulder_pan: ~180 deg/s
-    - 3.14     # shoulder_lift
-    - 3.14     # elbow_flex
-    - 3.14     # wrist_flex
-    - 3.14     # wrist_roll
-    - 50.0     # gripper (raw units/s)
-  # Gripper range in RAW COMMAND UNITS (open, close)
-  # For STS3215 in RANGE_0_100 mode: 0=open, 100=close
-  gripper_range: [0.0, 100.0]
+    - 0.5      # shoulder_pan (rad/s)
+    - 0.5      # shoulder_lift
+    - 0.5      # elbow_flex
+    - 0.5      # wrist_flex
+    - 0.5      # wrist_roll
+    - 20.0     # gripper (raw percentage points/s)
+  # ACT gripper endpoints mapped through encoder coordinates, not driver extrema.
+  gripper_range: [40.04046467640555, 3.4859924870570294]  # driver values for ACT open/closed
+  gripper_policy_range: [0.8, -0.02]  # open, closed (radians)
   action_space: "joint_position"   # Must match training (joint_position for SO-101)
   action_units: "rad"              # Must match training (rad for SO-101)
 
@@ -49,14 +41,16 @@ cameras:
     # serial: "REPLACE_ME"         # Alternative to index: camera serial number
     width: 480                     # Must match training (480)
     height: 360                    # Must match training (360)
+    backend: 200                   # Linux V4L2 capture
     fps: 10                        # Must match training control_hz (10)
     calibration_file: null         # Optional: camera calibration file (e.g., lifecam.json). Note: calibration is for 1280x720; policy expects 480x360. Undistortion not currently applied.
   - name: "wrist_cam"              # Must be exactly "wrist_cam"
     type: "opencv"
-    index: 1
+    index: 2
     # serial: "REPLACE_ME"
     width: 480
     height: 360
+    backend: 200                   # Linux V4L2 capture
     fps: 10
     calibration_file: null         # Optional: camera calibration file
 
@@ -102,15 +96,14 @@ safety:
   #     - [-3.14, 3.14]
   #     - [-3.14, 3.14]
   #     - [0.0, 100.0]
-  # Max action delta per joint (RAD) - how much action can change per step
-  # Set based on max_joint_velocity / control_hz with safety margin
+  # Max action delta per step: arm joints in radians, gripper in raw percentage points
   max_action_delta:
-    - 0.314    # shoulder_pan: ~18 deg/step at 10Hz
-    - 0.314    # shoulder_lift
-    - 0.314    # elbow_flex
-    - 0.314    # wrist_flex
-    - 0.314    # wrist_roll
-    - 5.0      # gripper (raw units/step)
+    - 0.05     # arm joints: ~2.9 deg/step at 10Hz
+    - 0.05
+    - 0.05
+    - 0.05
+    - 0.05
+    - 2.0      # gripper (raw percentage points/step)
   inference_timeout_s: 1.0         # Max time for policy inference
   camera_stale_timeout_s: 0.5      # Max age of camera frame
   estop_key: "space"               # Keyboard key for software E-stop
@@ -129,7 +122,7 @@ logging:
 control_hz: 10                     # MUST match training fps (10Hz for this task)
 
 mode: "dry_run"                    # Default mode: dry_run | scaled | full
-action_scale: 0.3                  # For scaled mode: action delta multiplier (0, 1]
+action_scale: 0.2                  # For scaled mode: action delta multiplier (0, 1]
 
 # Task string MUST match training exactly (from dataset info.json)
 task_string: "Stack the two blue cubes on the red target: place one cube on the target, then stack the second cube on top of it."
