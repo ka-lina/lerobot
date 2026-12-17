@@ -14,6 +14,11 @@ The long, verified how-tos live in [`instructions/`](instructions/) — this
 README is the map and the short version. Start there for anything beyond the
 examples below.
 
+For real SO-101 planner collection, see [`instructions/auto-real.md`](instructions/auto-real.md).
+The `auto-real` profile records physical teaching poses, plans smooth pick/place
+and reset routes, and writes verified dual-camera LeRobot episodes for later
+fine-tuning. Collection, training and deployment each have a separate config.
+
 ## Pipeline at a glance
 
 ```

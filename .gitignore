@@ -4,6 +4,7 @@ connections.txt
 data/
 .venv/
 outputs/
+datasets/auto-real/
 so101-pick-place/
 SO-101/
 __pycache__/

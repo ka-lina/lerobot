@@ -1,0 +1,76 @@
+{
+  "schema": "so101_embodiment_v1",
+  "joint_names": [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper"
+  ],
+  "mapping_kind": "nominal_encoder_zero_2048",
+  "scale_rad_per_unit": [
+    0.017453292519943295,
+    0.017453292519943295,
+    0.017453292519943295,
+    0.017453292519943295,
+    0.017453292519943295,
+    0.022432275748709537
+  ],
+  "offset_rad": [
+    0.15957296018233869,
+    0.026851219261451224,
+    -0.22555024179619027,
+    -0.1526683609436798,
+    -0.0007671776931843207,
+    -0.09819874472759305
+  ],
+  "follower_calibration": {
+    "shoulder_pan": {
+      "id": 1,
+      "drive_mode": 0,
+      "homing_offset": -1165,
+      "range_min": 791,
+      "range_max": 3513
+    },
+    "shoulder_lift": {
+      "id": 2,
+      "drive_mode": 0,
+      "homing_offset": -1804,
+      "range_min": 882,
+      "range_max": 3249
+    },
+    "elbow_flex": {
+      "id": 3,
+      "drive_mode": 0,
+      "homing_offset": 1976,
+      "range_min": 800,
+      "range_max": 3002
+    },
+    "wrist_flex": {
+      "id": 4,
+      "drive_mode": 0,
+      "homing_offset": -1916,
+      "range_min": 814,
+      "range_max": 3083
+    },
+    "wrist_roll": {
+      "id": 5,
+      "drive_mode": 0,
+      "homing_offset": -1848,
+      "range_min": 0,
+      "range_max": 4095
+    },
+    "gripper": {
+      "id": 6,
+      "drive_mode": 0,
+      "homing_offset": 1134,
+      "range_min": 1984,
+      "range_max": 3446
+    }
+  },
+  "status": "NOMINAL_ENCODER_MAPPING",
+  "hardware_deployment_qualified": false,
+  "note": "Same encoder/URDF boundary as SR; trajectories are taught on the physical arm, no fitted mechanical zeros asserted.",
+  "profile_id": "2247fab37783a6c61d05ab02d5df12b7cf5fa3c0bac97c13d71d62a104910f1f"
+}
