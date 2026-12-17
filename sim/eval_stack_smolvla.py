@@ -22,6 +22,16 @@ full-length episode takes minutes: start with --episodes 10.
     # instead of executing the checkpoint's full 50-step / 5 s chunk):
     ... --n-action-steps 10
 
+    # grasp-precision fixes (jitter / missed grasps; see fine-tune.md S7):
+    # temporal ensembling averages overlapping chunks, EMA smoothing
+    # low-passes the executed command:
+    ... --n-action-steps 10 --temporal-ensemble 5 --action-smoothing 0.6
+    ... --num-steps 20            # more flow-matching steps (SmolVLA)
+
+    # step-1 diagnostic: replay exact *training* placements/colours:
+    ... --train-placements /mnt/e/lerobot/stack_task/stack_dataset_provenance.json \
+        --episode-indices 0,1,2 --episodes 3
+
     # only if the dataset was generated with --adapter:
     ... --adapter
 
@@ -68,23 +78,52 @@ def build_sampler_args(a) -> SimpleNamespace:
         settle_s=0.5)
 
 
-def load_policy(checkpoint: str, device: str, n_action_steps: int):
+def load_policy(checkpoint: str, device: str, n_action_steps: int, num_steps: int = 0):
     from lerobot.common.control_utils import predict_action  # noqa: F401  (documented entry point)
     from lerobot.policies.factory import make_pre_post_processors
-    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
-    policy = SmolVLAPolicy.from_pretrained(checkpoint).to(device).eval()
+    cfg_path = Path(checkpoint) / "config.json"
+    ptype = json.loads(cfg_path.read_text()).get("type", "smolvla") if cfg_path.exists() else "smolvla"
+    if ptype == "act":
+        from lerobot.policies.act.modeling_act import ACTPolicy as Policy
+    else:
+        from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy as Policy
+
+    policy = Policy.from_pretrained(checkpoint).to(device).eval()
     if n_action_steps > 0:
         if n_action_steps > policy.config.chunk_size:
             raise ValueError(f"--n-action-steps {n_action_steps} > chunk_size "
                              f"{policy.config.chunk_size}")
         policy.config.n_action_steps = n_action_steps
-    print(f"policy: {checkpoint}  chunk_size={policy.config.chunk_size} "
-          f"n_action_steps={policy.config.n_action_steps}")
+    if num_steps > 0 and hasattr(policy.config, "num_steps"):
+        policy.config.num_steps = num_steps
+    print(f"policy: {checkpoint}  type={ptype} chunk_size={policy.config.chunk_size} "
+          f"n_action_steps={policy.config.n_action_steps} "
+          f"num_steps={getattr(policy.config, 'num_steps', None)}")
     preprocessor, postprocessor = make_pre_post_processors(
         policy.config, pretrained_path=checkpoint,
         preprocessor_overrides={"device_processor": {"device": device}})
     return policy, preprocessor, postprocessor
+
+
+def predict_chunk(obs: dict, policy, preprocessor, postprocessor, device) -> np.ndarray:
+    """Full postprocessed action chunk (chunk_size, action_dim), policy units.
+
+    Used for temporal ensembling: predict a fresh chunk every control step
+    and average the predictions that cover the current step (ACT-style),
+    which suppresses the per-chunk sampling noise behind grasp jitter.
+    """
+    from lerobot.common.control_utils import prepare_observation_for_inference
+
+    obs = dict(obs)
+    task = obs.pop("task", "")
+    with torch.inference_mode():
+        batch = prepare_observation_for_inference(obs, device, task)
+        batch = preprocessor(batch)
+        chunk = policy.predict_action_chunk(batch)
+        chunk = postprocessor(chunk)
+    out = chunk.detach().cpu().numpy() if torch.is_tensor(chunk) else np.asarray(chunk)
+    return out.reshape(-1, out.shape[-1])
 
 
 def main() -> int:
@@ -98,7 +137,28 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=600,
                     help="control steps per episode at 10 Hz (600 = 60 s; expert episodes are ~46 s)")
     ap.add_argument("--n-action-steps", type=int, default=0,
-                    help="0 = checkpoint config value; try 10-20 for tighter closed loop")
+                    help="0 = checkpoint config value; 10-20 recommended for grasp "
+                         "precision (50 = 5 s open-loop at 10 Hz, easily overshoots)")
+    ap.add_argument("--num-steps", type=int, default=0,
+                    help="SmolVLA flow-matching integration steps (0 = checkpoint, usually 10); "
+                         "20 can smooth late-horizon actions at 2x sampling cost")
+    ap.add_argument("--action-smoothing", type=float, default=1.0,
+                    help="EMA alpha on executed joints 0-4 and gripper: "
+                         "cmd = alpha*raw + (1-alpha)*prev (1.0 = off; try 0.5-0.8)")
+    ap.add_argument("--gripper-smoothing", type=float, default=None,
+                    help="EMA alpha for the gripper only (default: --action-smoothing)")
+    ap.add_argument("--temporal-ensemble", type=int, default=0,
+                    help="if >0, predict a chunk every step and uniformly average the "
+                         "last K chunks covering this step (ACT-style; ignores "
+                         "--n-action-steps queue, costs one inference/step)")
+    ap.add_argument("--train-placements", default=None,
+                    help="stack_dataset_provenance.json: replay exact training "
+                         "placements + colours (step-1 train-vs-held-out diagnostic)")
+    ap.add_argument("--episode-indices", default=None,
+                    help="comma-separated provenance episode indices for "
+                         "--train-placements (default: first --episodes)")
+    ap.add_argument("--log-actions", default=None,
+                    help="dir for per-episode raw/executed action .npz logs (jitter analysis)")
     ap.add_argument("--adapter", action="store_true",
                     help="dataset was generated with --adapter: convert rad<->adapter units")
     ap.add_argument("--task", default=gsd.DEFAULT_TASK)
@@ -134,6 +194,14 @@ def main() -> int:
     ap.add_argument("--gif-width", type=int, default=640)
     ap.add_argument("--results-json", default=None)
     args = ap.parse_args()
+    if not 0.0 < args.action_smoothing <= 1.0:
+        ap.error("--action-smoothing must be in (0, 1]")
+    if args.gripper_smoothing is not None and not 0.0 < args.gripper_smoothing <= 1.0:
+        ap.error("--gripper-smoothing must be in (0, 1]")
+    if args.gripper_smoothing is None:
+        args.gripper_smoothing = args.action_smoothing
+    if args.temporal_ensemble < 0:
+        ap.error("--temporal-ensemble must be >= 0")
 
     from lerobot.common.control_utils import predict_action
 
@@ -169,8 +237,24 @@ def main() -> int:
         return (q - offset) / scale if scale is not None else q
 
     policy, preprocessor, postprocessor = load_policy(
-        args.checkpoint, args.device, args.n_action_steps)
+        args.checkpoint, args.device, args.n_action_steps, args.num_steps)
+    if args.temporal_ensemble == 0 and policy.config.n_action_steps >= 30:
+        print("WARNING: executing >=30 chunk steps open-loop (3+ s without visual "
+              "feedback). For grasp precision use --n-action-steps 10, or "
+              "--temporal-ensemble 5.")
     device = torch.device(args.device)
+
+    train_eps = []
+    episode_indices: list[int] = []
+    if args.train_placements:
+        prov = json.loads(Path(args.train_placements).read_text())
+        by_idx = {int(e["episode_index"]): e for e in prov["episodes"]}
+        if args.episode_indices:
+            episode_indices = [int(x) for x in args.episode_indices.split(",") if x.strip()]
+        else:
+            episode_indices = sorted(by_idx)[:args.episodes]
+        train_eps = [by_idx[i] for i in episode_indices]
+        print(f"train-placement mode: {len(train_eps)} episodes from {args.train_placements}")
     renders_dir = Path(args.save_renders) if args.save_renders else None
     if renders_dir:
         renders_dir.mkdir(parents=True, exist_ok=True)
@@ -178,29 +262,51 @@ def main() -> int:
     if gif_dir:
         gif_dir.mkdir(parents=True, exist_ok=True)
 
+    actions_dir = Path(args.log_actions) if args.log_actions else None
+    if actions_dir:
+        actions_dir.mkdir(parents=True, exist_ok=True)
+
     results: list[dict] = []
     for ep in range(args.episodes):
         t0 = time.time()
+        train_ep = train_eps[ep] if args.train_placements and ep < len(train_eps) else None
+        seed_rec = int(train_ep["task_seed"]) if train_ep else args.seed + ep
         rng = np.random.default_rng(args.seed + ep)
         placed = None
-        for _attempt in range(20):
-            placement = sampler.sample(rng)
-            if placement is None:
-                continue
+        if train_ep is not None:
+            p = train_ep["placement"]
+            placement = gsd.Placement(
+                target_xy=tuple(p["target_xy"]),
+                cube_xys=[tuple(xy) for xy in p["cube_xys"]],
+                cube_yaws=list(p["cube_yaws"]))
             try:
                 cube_xyzs, target_xyz = gsd.apply_placement(
                     scene, placement, home, sargs.settle_s)
                 placed = (placement, cube_xyzs, target_xyz)
-                break
-            except RuntimeError:
-                continue
+            except RuntimeError as exc:
+                print(f"[ep {ep}] train placement failed to settle: {exc}", flush=True)
+        else:
+            for _attempt in range(20):
+                placement = sampler.sample(rng)
+                if placement is None:
+                    continue
+                try:
+                    cube_xyzs, target_xyz = gsd.apply_placement(
+                        scene, placement, home, sargs.settle_s)
+                    placed = (placement, cube_xyzs, target_xyz)
+                    break
+                except RuntimeError:
+                    continue
         if placed is None:
             print(f"[ep {ep}] sampler exhausted, counting as failure", flush=True)
-            results.append({"episode": ep, "seed": args.seed + ep, "success": False,
+            results.append({"episode": ep, "seed": seed_rec, "success": False,
                             "error": "sampler-exhausted"})
             continue
         placement, cube_xyzs, _target_xyz = placed
-        if args.randomize_colors:
+        if train_ep is not None and not args.randomize_colors:
+            cubes_rgb = tuple(tuple(c) for c in train_ep["colors"]["cubes_rgb255"])
+            target_rgb = tuple(train_ep["colors"]["target_rgb255"])
+        elif args.randomize_colors:
             color_rng = np.random.default_rng(np.random.SeedSequence(
                 [(args.seed + ep) % (2 ** 32), 0xC0107]))
             cubes_rgb, target_rgb = gst.sample_episode_colors255(
@@ -225,6 +331,10 @@ def main() -> int:
         steps_run = 0
         first_frame = final_frame = None
         gif_frames: list[Image.Image] = []
+        prev_cmd = None
+        chunk_buffer: list[tuple[int, np.ndarray]] = []  # (issue_step, chunk_rad)
+        raw_log: list[np.ndarray] = []
+        exec_log: list[np.ndarray] = []
         for step in range(args.max_steps):
             steps_run = step + 1
             frames = {}
@@ -244,11 +354,34 @@ def main() -> int:
                 "observation.state": to_policy_units(scene.arm_qpos()),
                 "observation.images.main_cam": frames["main_cam"],
                 "observation.images.wrist_cam": frames["wrist_cam"],
+                "task": args.task,
             }
-            action = predict_action(obs, policy, device, preprocessor,
-                                    postprocessor, use_amp=False, task=args.task)
-            ctrl = np.clip(to_rad(action.cpu().numpy() if torch.is_tensor(action)
-                                  else np.asarray(action)), scene.lo, scene.hi)
+            if args.temporal_ensemble > 0:
+                chunk_pol = predict_chunk(obs, policy, preprocessor, postprocessor, device)
+                chunk_rad = np.stack([to_rad(row) for row in chunk_pol])
+                chunk_buffer.append((step, chunk_rad))
+                cand = [c[step - issue] for issue, c in chunk_buffer
+                        if 0 <= step - issue < len(c)][-args.temporal_ensemble:]
+                raw_rad = np.mean(cand, axis=0)
+                # prune chunks that can no longer cover the current step
+                chunk_buffer = [(i, c) for i, c in chunk_buffer if step - i < len(c)]
+            else:
+                action = predict_action(
+                    {k: v for k, v in obs.items() if k != "task"},
+                    policy, device, preprocessor, postprocessor,
+                    use_amp=False, task=args.task)
+                raw_rad = to_rad(action.cpu().numpy() if torch.is_tensor(action)
+                                 else np.asarray(action))
+            raw_log.append(raw_rad.copy())
+            ctrl = raw_rad.copy()
+            if prev_cmd is not None and (args.action_smoothing < 1.0
+                                         or args.gripper_smoothing < 1.0):
+                alpha = np.full(6, args.action_smoothing)
+                alpha[5] = args.gripper_smoothing
+                ctrl = alpha * ctrl + (1.0 - alpha) * prev_cmd
+            ctrl = np.clip(ctrl, scene.lo, scene.hi)
+            prev_cmd = ctrl.copy()
+            exec_log.append(ctrl.copy())
             scene.set_ctrl(ctrl)
             for _ in range(nsub):
                 mujoco.mj_step(scene.model, scene.data)
@@ -262,13 +395,32 @@ def main() -> int:
                     break
         ok, metrics = gsd.assess(scene, info, args.stack_tol)
         cube1 = metrics["cubes"][0]["placed"] if metrics else False
-        rec = {"episode": ep, "seed": args.seed + ep, "success": bool(ok),
+        # grasp diagnostics: did each cube ever leave the table?
+        lifted, lift_mm = [], []
+        for c in scene.cubes:
+            gain = info["cube_z_max"][c["name"]] - float(info["cube_start"][c["name"]][2])
+            lift_mm.append(round(gain * 1e3, 1))
+            lifted.append(bool(gain > 0.025))
+        raw_arr = np.array(raw_log) if raw_log else np.zeros((0, 6))
+        exec_arr = np.array(exec_log) if exec_log else np.zeros((0, 6))
+        jitter = {}
+        if len(raw_arr) > 1:
+            d = np.abs(np.diff(raw_arr, axis=0))
+            jitter = {"raw_mean_abs_delta": round(float(d.mean()), 5),
+                      "raw_p95_abs_delta": round(float(np.percentile(d, 95)), 5),
+                      "exec_mean_abs_delta": round(float(np.abs(np.diff(exec_arr, axis=0)).mean()), 5)
+                      if len(exec_arr) > 1 else None}
+        if actions_dir is not None and len(raw_arr):
+            np.savez_compressed(actions_dir / f"ep{ep:03d}_seed{seed_rec}_actions.npz",
+                                raw_rad=raw_arr, exec_rad=exec_arr)
+        rec = {"episode": ep, "seed": seed_rec, "success": bool(ok),
                "cube1_placed": bool(cube1), "steps": steps_run, "colors": colors_rec,
+               "cube_lifted": lifted, "cube_lift_gain_mm": lift_mm, "jitter": jitter,
                "elapsed_s": round(time.time() - t0, 1),
                "target_m": metrics["target_m"] if metrics else None,
                "cubes": metrics["cubes"] if metrics else None}
         results.append(rec)
-        print(f"[ep {ep}] seed={args.seed + ep} success={ok} cube1={cube1} "
+        print(f"[ep {ep}] seed={seed_rec} success={ok} cube1={cube1} lifted={lifted} "
               f"steps={steps_run} ({time.time() - t0:.0f}s) "
               f"offsets_mm={[c['offset_mm'] for c in rec['cubes']] if rec['cubes'] else None}",
               flush=True)
@@ -277,7 +429,7 @@ def main() -> int:
             Image.fromarray(final_frame).save(renders_dir / f"ep{ep:03d}_final.png")
         if gif_dir is not None and gif_frames:
             tag = "success" if ok else "fail"
-            gif_path = gif_dir / f"ep{ep:03d}_seed{args.seed + ep}_{tag}.gif"
+            gif_path = gif_dir / f"ep{ep:03d}_seed{seed_rec}_{tag}.gif"
             duration_ms = round(1000 * max(1, args.gif_every) / control_hz)
             gif_frames[0].save(gif_path, save_all=True, append_images=gif_frames[1:],
                                duration=duration_ms, loop=0)
@@ -286,10 +438,18 @@ def main() -> int:
 
     n_ok = sum(r["success"] for r in results)
     n_c1 = sum(r.get("cube1_placed", False) for r in results)
+    n_lift1 = sum(1 for r in results if r.get("cube_lifted") and r["cube_lifted"][0])
     summary = {"checkpoint": args.checkpoint, "episodes": len(results),
                "successes": n_ok, "success_rate": n_ok / max(len(results), 1),
                "cube1_only_rate": n_c1 / max(len(results), 1),
-               "n_action_steps": policy.config.n_action_steps, "adapter": args.adapter,
+               "cube1_lifted_rate": n_lift1 / max(len(results), 1),
+               "n_action_steps": policy.config.n_action_steps,
+               "num_steps": getattr(policy.config, "num_steps", None),
+               "action_smoothing": args.action_smoothing,
+               "gripper_smoothing": args.gripper_smoothing,
+               "temporal_ensemble": args.temporal_ensemble,
+               "train_placements": bool(args.train_placements),
+               "adapter": args.adapter,
                "cube_color_rgb255": list(args.cube_color),
                "cube2_color_rgb255": list(args.cube2_color),
                "target_color_rgb255": list(args.target_color),

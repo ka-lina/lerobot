@@ -383,6 +383,8 @@ python sim/generate_stack_trajectory.py \
 | Policy acts in wrong units / ignores sim | Train/eval units mismatch — check `units:` from the checker; use eval `--adapter` iff dataset was generated with `--adapter` |
 | Policy trained in sim misses cubes/target on the real robot | Colour gap: the legacy dataset is fixed pure blue/red with no variation — regenerate/append with the default real-centred colour jitter (§1.1.1) and eval at the fixed real colours (`--cube-color/--cube2-color/--target-color`), or use eval `--randomize-colors` to measure colour robustness in sim first |
 | Grasps imprecise but approach correct | Try eval `--n-action-steps 10`; if still poor, more training data/epochs before more tuning (§2.3, §1.1) |
+| Jittery motion, closes gripper just beside cube | Executing the full 50-step chunk open-loop (5 s at 10 Hz) + per-chunk sampling noise. Use `--n-action-steps 10` or `--temporal-ensemble 5`, `--action-smoothing 0.6` (§7) |
+| Policy grasps on training placements but not held-out | Coverage/generalization gap: append targeted data (§7: `--edge-bias`, `--grasp-duration-scale`), evaluate with `--train-placements` to confirm the split |
 | Eval success 0% with sane-looking motion | Wrong `--task` string or swapped cameras; task must match training exactly (§1.2) |
 
 ## 6. Cheat sheet
@@ -407,3 +409,248 @@ python sim/eval_stack_smolvla.py \
   --results-json outputs/smolvla_stack/eval_last.json \
   --save-gif-dir outputs/smolvla_stack/gifs --gif-cams both
 ```
+
+## 7. Grasp-precision fixes (jittery motion, missed grasps)
+
+Symptom addressed: correct task sequence (cube 1 → target → cube 2 →
+target) but constant jitter and gripper closing beside the cube.
+
+**Diagnosis on the existing run2 checkpoint** (`sim/diag_policy.py`, offline
+open-loop error vs expert actions on training episodes 0–1, 34 probes):
+
+| Metric | Value | Reading |
+|---|---|---|
+| MAE @ horizon 0 | 0.011 rad (descend stage 0.007) | policy *did* learn grasps on training frames |
+| MAE @ horizon 10 | 0.023 rad (0.018 with `--num-steps 20`) | error doubles within the executed chunk |
+| chunk jitter mean \|Δpred\| | 0.0109 vs expert 0.0063 | predictions 1.7× jitterier than expert |
+| executed chunk | `n_action_steps=50` = 5 s open-loop | no visual feedback through descend+grasp (2.5 s + 1.5 s) |
+
+So this is primarily an **execution/chunking + generalization** problem,
+not a broken pipeline. Also found: both earlier runs froze the vision
+encoder, and run2 used batch 32 with the batch-8 LR (1e-4).
+
+### 7.1 Eval-time fixes (no retraining — try these first on run2)
+
+```bash
+# tighter closed loop only:
+python sim/eval_stack_smolvla.py --checkpoint outputs/smolvla_stack_run2/checkpoints/last/pretrained_model \
+  --episodes 10 --seed 900000 --n-action-steps 10
+
+# + temporal ensembling (average last K chunks covering each step) + EMA smoothing:
+... --temporal-ensemble 5 --action-smoothing 0.6 --log-actions outputs/diag_actions
+
+# step-1 split test: exact training placements/colours (grasp there but not
+# held-out => coverage problem; miss there too => precision problem):
+... --train-placements /mnt/e/lerobot/stack_task/stack_dataset_provenance.json \
+    --episode-indices 0,1,2 --episodes 3 --n-action-steps 10
+
+# offline numeric diagnostic (no rollout rendering):
+.venv/bin/python sim/diag_policy.py \
+  --checkpoint outputs/smolvla_stack_run2/checkpoints/last/pretrained_model \
+  --episodes 0,1,2 --stride 10 --output-json outputs/diag_run2.json
+# add --num-steps 20 to compare flow-matching steps on identical probes
+```
+
+Eval now warns when executing ≥30 steps open-loop, records per-episode
+`cube_lifted` (did each cube leave the table?) and raw/executed jitter
+stats, and `--log-actions DIR` saves action traces for jitter analysis.
+Note temporal ensembling costs one policy inference per control step
+(rendering still dominates in sim; on the real robot budget for it).
+
+### 7.2 Targeted data (append; existing 100 episodes stay)
+
+```bash
+python sim/generate_stack_dataset.py --root /mnt/e/lerobot/stack_task \
+    --num-episodes 50 --seed 200 --resume \
+    --grasp-duration-scale 1.6 --recovery-fraction 0.25 --edge-bias 0.3
+python sim/check_stack_dataset.py --root /mnt/e/lerobot/stack_task
+```
+
+- `--grasp-duration-scale 1.6`: descend/grasp/lower/release stages run
+  1.6× longer → ~28% more frames in the precision phases, slower close.
+- `--recovery-fraction 0.25`: 25% of episodes start each grasp with a
+  scripted miss (offset +x, default 40 mm — physics-verified to clear the
+  cube; 20 mm pushes it ~25 mm and breaks the re-grasp), retreat, reopen,
+  then grasp normally. Verified episodes only; `recovery` is recorded in
+  the provenance. Limitation: clean-miss recovery only — a finger that
+  *nudges* the cube is not re-targeted by the open-loop planner.
+- `--edge-bias 0.3`: 30% of sampled target/cube coordinates are pushed
+  into an outer 20% workspace band (the 5×5 grasp-coverage audit of the
+  original 100 episodes showed empty edge cells).
+
+Audit your own coverage any time from the provenance:
+`settled_cube_m` / `stage_goals` give every grasp xy (and `colors`).
+
+### 7.3 Retrain: GRASP_FIX preset
+
+```bash
+GRASP_FIX=1 bash sim/train_smolvla_stack.sh
+# = UNFREEZE_VISION=1, BATCH_SIZE=4, EPOCHS=10, --policy.num_steps=20,
+#   --policy.n_action_steps=10 (saved in checkpoint config), LR scaled by
+#   batch (1e-4 @ batch 8 sqrt rule; explicit LR=/pass-through wins)
+# -> outputs/smolvla_stack_graspfix/
+# OOM with unfrozen vision? BATCH_SIZE=2 GRASP_FIX=1 bash sim/train_smolvla_stack.sh
+```
+
+Evaluate several checkpoints on the **same** seed set, three ways each:
+default (uses saved `n_action_steps=10`), `--temporal-ensemble 5
+--action-smoothing 0.6`, and record `success_rate` + `cube1_lifted_rate`
+from the results JSON.
+
+### 7.4 Fallback: ACT on the same data
+
+```bash
+bash sim/train_act_stack.sh            # 30 epochs, batch 32, chunk 50
+python sim/eval_stack_smolvla.py \
+  --checkpoint outputs/act_stack/checkpoints/last/pretrained_model \
+  --episodes 20 --seed 900000
+```
+
+`sim/train_act_stack.sh` mirrors the SmolVLA launcher (preflight, derived
+steps, pass-through flags). ACT-specifics: trained from scratch (ResNet-18
+ImageNet backbone), `chunk_size=50`, built-in temporal ensembling
+(`temporal_ensemble_coeff=0.01`, requires `n_action_steps=1` — the eval
+script's `--temporal-ensemble` overrides it). The eval script selects the
+policy class from the checkpoint config, so both checkpoint types above
+evaluate with the same command. ACT step time at batch 32 is substantial;
+checkpoints save every ~STEPS/10 — evaluate intermediate ones rather than
+waiting for the final step.
+
+## 8. ACT fine-tuning (detailed guide)
+
+ACT (Action Chunking Transformer) trains **from scratch** with a ResNet-18
+visual backbone (ImageNet-pretrained) and a transformer policy head.
+Unlike SmolVLA fine-tuning, there is no VLM weight initialization — ACT
+learns the entire vision→action mapping on your data. This makes it more
+data-hungry but also more flexible for grasping tasks where the
+pretrained SmolVLA features don't transfer well.
+
+### 8.1 Why ACT for this task?
+
+- **Built-in temporal ensembling** (ACT paper §3.4): with
+  `temporal_ensemble_coeff > 0`, `select_action` averages overlapping
+  action chunks across time steps, suppressing the per-chunk noise that
+  causes SmolVLA's grasp jitter. The eval script's `--temporal-ensemble`
+  provides a similar effect but ACT's is native and cheaper at inference
+  (no extra forward passes).
+- **Shorter default chunk (50 steps)** matches the grasp-phase duration
+  (≈5 s at 10 Hz). SmolVLA's default 50 steps was a fine-tune inheritance;
+  ACT's native 100-step chunk is 10 s, too coarse for the 2.5 s descend +
+  1.5 s grasp window. Our preset overrides to 50.
+- **Cleaner failure mode**: when ACT misses a grasp, the ensembled policy
+  naturally re-plans rather than jittering in place — no recovery demos
+  required (though they don't hurt).
+
+### 8.2 Launch
+
+```bash
+# Default: 30 epochs, batch 32, chunk 50, temporal_ensemble_coeff=0.01
+bash sim/train_act_stack.sh
+
+# Longer run (more epochs is usually better for from-scratch):
+EPOCHS=50 bash sim/train_act_stack.sh
+
+# VRAM-limited (batch 16, 1e-5 LR scales with sqrt rule from 1e-5 @ batch 32):
+BATCH_SIZE=16 bash sim/train_act_stack.sh
+
+# Explicit step count (e.g. for a quick smoke test):
+STEPS=60000 bash sim/train_act_stack.sh
+
+# Disable built-in ensembling, use n_action_steps=10 instead (eval will
+# use --temporal-ensemble or --n-action-steps as for SmolVLA):
+ENSEMBLE_COEFF=off N_ACTION_STEPS=10 bash sim/train_act_stack.sh
+
+# Custom output dir (keep multiple runs side-by-side):
+OUTPUT_DIR=outputs/act_stack_run2 bash sim/train_act_stack.sh
+
+# Pass-through flags to lerobot-train:
+bash sim/train_act_stack.sh --policy.optimizer_lr=2e-5
+```
+
+**Environment variables:**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DATASET_ROOT` | `/mnt/e/lerobot/stack_task` | dataset root (same as SmolVLA) |
+| `DATASET_REPO_ID` | `local/so101-stack-2cube` | must match generation |
+| `OUTPUT_DIR` | `outputs/act_stack` | checkpoints + logs |
+| `BATCH_SIZE` | `32` | per-step batch (ACT from-scratch needs larger batches than SmolVLA fine-tune) |
+| `EPOCHS` | `30` | epochs (more is usually better) |
+| `LR` | `1e-5` | optimizer LR (base for batch 32; scales with sqrt(batch/32)) |
+| `CHUNK_SIZE` | `50` | prediction horizon (5 s @ 10 Hz) |
+| `ENSEMBLE_COEFF` | `0.01` | ACT temporal ensembling coeff; `off` to disable, forces `N_ACTION_STEPS=10` |
+| `N_ACTION_STEPS` | `1` (or `10` if `ENSEMBLE_COEFF=off`) | steps executed per replan |
+
+### 8.3 Key differences from SmolVLA training
+
+| Aspect | SmolVLA fine-tune | ACT from-scratch |
+|---|---|---|
+| **Vision init** | Frozen SigLIP (SmolVLM2) | ImageNet ResNet-18 |
+| **Epochs needed** | 5–10 | 30–50+ |
+| **Batch size** | 4–8 (frozen vis) / 2–4 (unfrozen) | 16–32 |
+| **LR** | 1e-4 @ batch 8 → scaled | 1e-5 @ batch 32 → scaled |
+| **Temporal ensembling** | Eval-time only (`--temporal-ensemble`) | Built-in (`temporal_ensemble_coeff`) + eval-time |
+| **n_action_steps** | 10–20 (replan every 1–2 s) | 1 with ensembling, 10 without |
+| **Data efficiency** | High (VLM prior) | Lower (needs more episodes) |
+| **Grasp jitter** | High without fixes | Low with ensembling |
+| **Step time (batch 32)** | ~0.5 s | ~10–15 s (from-scratch + larger net) |
+
+### 8.4 ACT eval flags (same script, auto-detected)
+
+The eval script `sim/eval_stack_smolvla.py` reads the checkpoint's
+`config.json` to select SmolVLA vs ACT. For ACT checkpoints:
+
+- Built-in temporal ensembling is **always on** (policy's
+  `temporal_ensemble_coeff` controls it). No extra flags needed.
+- To override with the uniform-chunk-averaging method:
+  `--temporal-ensemble 5 --action-smoothing 0.6` (same as SmolVLA).
+- If trained with `ENSEMBLE_COEFF=off` + `N_ACTION_STEPS=10`, the
+  checkpoint's `n_action_steps=10` applies; use `--n-action-steps 10`
+  or `--temporal-ensemble 5` in eval.
+- `--num-steps` is ignored for ACT (no flow-matching).
+- `--train-placements`, `--log-actions`, `--n-action-steps` work identically.
+
+```bash
+# Native ACT ensembling (default, no extra flags):
+python sim/eval_stack_smolvla.py \
+  --checkpoint outputs/act_stack/checkpoints/last/pretrained_model \
+  --episodes 20 --seed 900000
+
+# Override with uniform K-chunk averaging (same as SmolVLA):
+... --temporal-ensemble 5 --action-smoothing 0.6
+```
+
+### 8.5 Recommended ACT workflow
+
+1. **Start with current dataset (150 eps, including recovery)**: the
+   recovery episodes + edge-biased sampling are more valuable for ACT
+   (no VLM prior to lean on).
+2. **Train 50 epochs, batch 32** (or 16 if OOM):
+   ```bash
+   EPOCHS=50 bash sim/train_act_stack.sh
+   ```
+   ~73k steps @ batch 32 ≈ 12–18 h on RTX 5070 (step time ~10–15 s).
+3. **Evaluate multiple checkpoints** (not just `last`), same seed set:
+   ```bash
+   for ckpt in outputs/act_stack/checkpoints/*/pretrained_model; do
+     python sim/eval_stack_smolvla.py --checkpoint "$ckpt" --episodes 15 --seed 900000
+   done
+   ```
+   Log `success_rate` + `cube1_lifted_rate` per step.
+4. **Compare against GRASP_FIX SmolVLA** on identical seeds. If ACT
+   wins, switch; if SmolVLA catches up with more data/epochs, stay.
+5. **If ACT still misses grasps**: add more targeted data (increase
+   `--num-episodes`, raise `--recovery-fraction`, add a second seed
+   batch) and retrain from scratch — ACT doesn't resume fine-tune style
+   as cleanly (no pretrained weights to preserve).
+
+### 8.6 Troubleshooting ACT
+
+| Symptom | Cause / fix |
+|---|---|
+| `n_action_steps must be 1 when using temporal ensembling` | You passed `N_ACTION_STEPS > 1` with `ENSEMBLE_COEFF != off`. Use `ENSEMBLE_COEFF=off N_ACTION_STEPS=10` or keep default. |
+| Training very slow (>15 s/step) | Normal for ACT from-scratch at batch 32. Reduce `BATCH_SIZE` if OOM, but don't expect <8 s/step on 12 GB. |
+| Success rate flatlines at ~0% | Usually too few epochs. ACT from-scratch needs 30–50+ epochs on 150 eps. Check `cube1_lifted_rate` — if >0, the approach works, grasp just needs more data/epochs. |
+| `temporal_ensemble_coeff` not in config | Old checkpoint from before the ACT preset. Regenerate with current `sim/train_act_stack.sh`. |
+| Eval warns "executing ≥30 steps open-loop" | You trained with `ENSEMBLE_COEFF=off` but eval uses default (built-in ensembling). Use `--temporal-ensemble 5` in eval to match the intent. |
+| Want to resume ACT mid-training | `lerobot-train --config_path outputs/act_stack/checkpoints/012345/pretrained_model/train_config.json --resume=true` works, but ACT doesn't benefit from "fine-tune resume" semantics like SmolVLA (no VLM weights to preserve). Fresh run with more epochs is usually simpler. |

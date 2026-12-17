@@ -539,6 +539,60 @@ class Scene:
         return best_x
 
 
+def apply_recorded_placement(scene: Scene, meta: dict, home: np.ndarray,
+                             settle_s: float) -> None:
+    """Move cubes/target to a recorded episode's placement (replay).
+
+    Dataset trajectory JSONs carry ``meta.placement`` / ``meta.settled_cube_m``
+    / ``meta.target_m``; the waypoints were planned for those positions, so
+    replay must restore them before executing -- otherwise the arm follows
+    the recorded joint trajectory in the default scene while the cubes sit
+    elsewhere (the classic "robot moves in a different scene" replay bug).
+    Settled positions are preferred (they are where the planner aimed);
+    sampled ``placement`` xy + yaws are the fallback. Legacy trajectories
+    without placement meta keep the scene defaults, with a warning.
+    """
+    placement = meta.get("placement") or {}
+    settled = meta.get("settled_cube_m") or []
+    target_m = meta.get("target_m")
+    if not placement and not settled:
+        print("WARNING replay: trajectory meta has no placement/settled_cube_m "
+              "-- cubes/target stay at scene defaults, so the recorded "
+              "waypoints will not match the displayed positions (legacy "
+              "trajectory JSON?).")
+        scene.reset_home(home)
+        return
+    m = scene.model
+    txy = (list(target_m[:2]) if target_m is not None
+           else placement.get("target_xy"))
+    if txy is not None:  # target body is static: move model body_pos, keep z
+        m.body_pos[scene.target_id][0:2] = txy
+    cube_xys = placement.get("cube_xys") or []
+    for i, cube in enumerate(scene.cubes):
+        if i < len(settled):
+            xyz = np.array(settled[i], dtype=float)
+        elif i < len(cube_xys):
+            xyz = np.array([cube_xys[i][0], cube_xys[i][1],
+                            float(cube["init"][2])])
+        else:
+            continue
+        cube["init"] = xyz
+        m.body_pos[cube["id"]] = xyz
+    scene.reset_home(home)
+    for cube, yaw in zip(scene.cubes, placement.get("cube_yaws") or []):
+        adr = cube["qadr"]
+        scene.data.qpos[adr + 3:adr + 7] = [float(np.cos(yaw / 2)), 0.0, 0.0,
+                                            float(np.sin(yaw / 2))]
+    mujoco.mj_forward(m, scene.data)
+    scene.set_ctrl(home)
+    for _ in range(round(settle_s / m.opt.timestep)):
+        mujoco.mj_step(m, scene.data)
+    print("Replay placement: target="
+          f"{np.round(scene.body_pos(scene.target_id), 4).tolist()} cubes="
+          + ", ".join(f"{c['name']}={np.round(scene.cube_pos(c), 4).tolist()}"
+                      for c in scene.cubes))
+
+
 def plan_trajectory(scene: Scene, home: np.ndarray, cube_xyzs: list[np.ndarray],
                     target_xyz: np.ndarray, args, defaults: dict) -> tuple[list[dict], list[dict]]:
     """Cartesian stage plan for every cube -> per-control-step joint targets.
@@ -551,6 +605,18 @@ def plan_trajectory(scene: Scene, home: np.ndarray, cube_xyzs: list[np.ndarray],
     target_top_z = float(target_xyz[2] + scene.target_half[2])
     opened, closed = args.open_rad, args.closed_rad
     scale = args.duration_scale
+    # Precision-stage slowdown (grasp-fix data): descend/grasp/lower/release
+    # get more control steps so the policy sees (and must imitate) a slower,
+    # more deliberate close/release. Default 1.0 = legacy timing.
+    gscale = float(getattr(args, "grasp_duration_scale", 1.0))
+    # Recovery demos: first grasp attempt is deliberately offset by
+    # recovery_offset_m in +x (default 0.04 m clears the cube footprint, so
+    # the gripper closes on empty air without pushing the cube -- 0.02 m was
+    # physics-verified to shove the cube ~25 mm and break the re-grasp), the
+    # gripper retreats and opens, then the normal approach+grasp follows.
+    # Teaches "miss -> back off -> re-approach" instead of jittering in place.
+    recovery = bool(getattr(args, "recovery_enabled", False))
+    rec_off = float(getattr(args, "recovery_offset_m", 0.04))
 
     # Per-cube grasp/place/carry points (TCP goal points, single-cube convention).
     per_cube = []
@@ -580,12 +646,26 @@ def plan_trajectory(scene: Scene, home: np.ndarray, cube_xyzs: list[np.ndarray],
                            np.array([pc["grasp"][0], pc["grasp"][1], safe_z]),
                            opened, 3.0 * scale))
         # Gentler final descent/release when stacking onto a cube than onto the target.
-        lower_dur = (2.5 if level == 0 else 3.5) * scale
-        release_dur = (1.5 if level == 0 else 2.0) * scale
+        lower_dur = (2.5 if level == 0 else 3.5) * scale * gscale
+        release_dur = (1.5 if level == 0 else 2.0) * scale * gscale
+        if recovery:
+            off = np.array([rec_off, 0.0, 0.0])
+            stages += [
+                (p + "recover_approach", pc["cube"], level,
+                 pc["above_grasp"] + off, opened, 2.0 * scale),
+                (p + "recover_descend", pc["cube"], level,
+                 pc["grasp"] + off, opened, 2.0 * scale * gscale),
+                (p + "recover_grasp", pc["cube"], level,
+                 pc["grasp"] + off, closed, 1.2 * scale * gscale),
+                (p + "recover_lift", pc["cube"], level,
+                 pc["above_grasp"] + off, closed, 1.8 * scale),
+                (p + "recover_open", pc["cube"], level,
+                 pc["above_grasp"] + off, opened, 1.0 * scale),
+            ]
         stages += [
             (p + "approach", pc["cube"], level, pc["above_grasp"], opened, 3.0 * scale),
-            (p + "descend", pc["cube"], level, pc["grasp"], opened, 2.5 * scale),
-            (p + "grasp", pc["cube"], level, pc["grasp"], closed, 1.5 * scale),
+            (p + "descend", pc["cube"], level, pc["grasp"], opened, 2.5 * scale * gscale),
+            (p + "grasp", pc["cube"], level, pc["grasp"], closed, 1.5 * scale * gscale),
             (p + "lift", pc["cube"], level, pc["carry"], closed, 2.5 * scale),
             (p + "transfer", pc["cube"], level, pc["above_place"], closed, 3.5 * scale),
             (p + "lower", pc["cube"], level, pc["place"], closed, lower_dur),
@@ -814,6 +894,8 @@ def main() -> int:
     ap.add_argument("--open-rad", type=float, default=defaults["open_rad"])
     ap.add_argument("--closed-rad", type=float, default=defaults["closed_rad"])
     ap.add_argument("--duration-scale", type=float, default=1.0, help="multiply all stage durations (slower)")
+    ap.add_argument("--grasp-duration-scale", type=float, default=1.0,
+                    help="multiply only precision-stage durations (descend/grasp/lower/release)")
     ap.add_argument("--roll-pref", type=float, default=0.0, help="preferred wrist_roll, rad (0 = home branch)")
     ap.add_argument("--gripper-force", type=float, default=None,
                     help="override gripper actuator force limit, N·m (default: scene value)")
@@ -856,7 +938,9 @@ def main() -> int:
         scene.apply_colors(cube_rgbs, target_rgb)
         print(f"Replay colours: cubes_rgb255={[list(c) for c in cube_rgbs]} "
               f"target_rgb255={list(target_rgb)}")
-        scene.reset_home(np.array(meta.get("home_rad", home)))
+        apply_recorded_placement(
+            scene, meta, np.array(meta.get("home_rad", home), dtype=float),
+            args.settle_s)
         info = execute(scene, waypoints, args, args.settle_s)
         return 0 if verify(scene, info, "Replay result:", args) else 2
 

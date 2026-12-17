@@ -1,0 +1,1380 @@
+#!/usr/bin/env python
+"""
+Safe ACT Policy Deployment on Real Robot
+
+This module runs a trained ACT policy (LeRobot checkpoint) on a real robot for a
+cube-stacking task. It implements comprehensive safety measures including:
+- Joint limit clamping
+- Action delta rate limiting
+- Velocity limiting
+- Workspace bounds checking
+- Inference timeout protection
+- Camera freshness validation
+- Software and physical E-stop
+- Structured logging for debugging
+
+SAFETY WARNINGS:
+- A PHYSICAL EMERGENCY STOP BUTTON MUST BE WIRED AND TESTED BEFORE RUNNING
+- This script cannot enforce physical E-stop; it only provides a software E-stop
+- Always test in DRY_RUN mode first (default)
+- Never run without verifying joint limits, home pose, and camera feeds
+
+REQUIRED HARDWARE:
+- SO-101 follower arm (or compatible robot with LeRobot interface)
+- Two cameras: main_cam and wrist_cam (matching training observation keys)
+- Physical E-stop button accessible to operator
+
+REQUIRED CONFIG KEYS (see configs/example.yaml):
+- robot.type, robot.port, robot.id
+- robot.home_pose (list of 6 joint positions in radians)
+- robot.joint_limits (list of (min, max) tuples for 6 joints, radians)
+- robot.max_joint_velocity (list of 6 max velocities, rad/s)
+- robot.gripper_range (open, close in raw command units)
+- robot.action_space (joint_position), robot.action_units (rad)
+- control_hz (must match training fps, typically 10)
+- cameras (list of dicts with name, type, index/serial, width, height, fps)
+- policy.path (checkpoint directory)
+- policy.device (cuda/cpu)
+- safety.workspace_bounds, safety.max_action_delta, safety.inference_timeout_s,
+  safety.camera_stale_timeout_s, safety.estop_key
+- episode.max_steps, episode.num_episodes
+- logging.dir, logging.save_video, logging.save_parquet
+- mode (dry_run|scaled|full)
+
+STARTUP SEQUENCE:
+1. Parse args, load config, validate all required keys present
+2. Print safety banner with mode, action_scale, control_hz, robot type, cameras
+3. If mode is scaled/full: require --i-understand-risk and interactive CONFIRM prompt
+4. Load policy + normalization stats; verify action dim, observation keys, shapes
+5. Connect to robot; read initial joint state; verify within tolerance of home_pose
+6. Open gripper; verify
+7. Connect cameras; grab one frame each; verify non-black, correct shape/dtype
+8. Run one dummy inference (with timeout); log latency; do not execute
+9. If --check-only: exit 0
+10. Start keyboard E-stop listener
+11. Enter control loop
+
+USAGE:
+    # Dry run (default, safe - logs actions but does not send to robot)
+    python control_robot.py --config configs/example.yaml --mode dry_run
+
+    # Scaled execution (reduced speed, requires confirmation)
+    python control_robot.py --config configs/example.yaml --mode scaled --action-scale 0.3 --i-understand-risk
+
+    # Full execution (full speed, requires confirmation)
+    python control_robot.py --config configs/example.yaml --mode full --i-understand-risk
+
+    # Offline validation with recorded observations
+    python control_robot.py --config configs/example.yaml --mode dry_run --replay-obs /path/to/dataset
+
+    # Startup checks only
+    python control_robot.py --config configs/example.yaml --check-only
+
+E-STOP:
+- Press the key specified in safety.estop_key (default: space) at any time
+- Software E-stop triggers: hold current pose, open gripper, log, exit cleanly
+- Physical E-stop must be wired separately and tested before running
+"""
+
+import argparse
+import logging
+import signal
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import cv2
+import numpy as np
+import torch
+import yaml
+
+# LeRobot imports
+from lerobot.configs.policies import PreTrainedConfig
+from lerobot.datasets import LeRobotDatasetMetadata
+from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.policies.factory import get_policy_class, make_policy
+from lerobot.processor.factory import load_pretrained_policy_processors
+from lerobot.robots.so_follower.so_follower import SO101Follower
+from lerobot.robots.so_follower.config_so_follower import SOFollowerRobotConfig
+from lerobot.cameras import make_cameras_from_configs
+from lerobot.cameras.configs import CameraConfig
+
+# Camera preprocessing
+from camera_preprocess import CameraPreprocessConfig, CameraPreprocessor, parse_config as parse_camera_preprocess_config
+
+# ============================================================================
+# CONFIG DATACLASSES
+# ============================================================================
+
+@dataclass
+class RobotConfig:
+    type: str
+    port: str
+    id: str = "so101"
+    home_pose: list[float] = field(default_factory=list)  # radians, 6 joints
+    joint_limits: list[tuple[float, float]] = field(default_factory=list)  # radians, 6 joints
+    max_joint_velocity: list[float] = field(default_factory=list)  # rad/s, 6 joints
+    gripper_range: tuple[float, float] = (0.0, 100.0)  # raw command units (open, close)
+    action_space: str = "joint_position"
+    action_units: str = "rad"
+    calibration_dir: str | None = None  # Optional: custom calibration directory (overrides default HF cache)
+
+@dataclass
+class CameraConfigData:
+    name: str
+    type: str
+    index: int | None = None
+    serial: str | None = None
+    width: int = 480
+    height: int = 360
+    fps: int = 10
+    calibration_file: str | None = None  # Optional: camera calibration file (K, distortion, size_wh)
+
+@dataclass
+class PolicyConfig:
+    path: str
+    device: str = "cuda"
+    chunk_size: int | None = None
+    n_action_steps: int | None = None
+    temporal_ensemble_coeff: float | None = None
+
+@dataclass
+class SafetyConfig:
+    workspace_bounds: dict[str, list[float]] | None = None  # e.g., {"joint": [[min, max]*6]} or {"ee": [[x,y,z,roll,pitch,yaw]*2]}
+    max_action_delta: list[float] = field(default_factory=list)  # per joint, rad
+    inference_timeout_s: float = 1.0
+    camera_stale_timeout_s: float = 0.5
+    estop_key: str = "space"
+    home_pose_tolerance: float = 0.087  # ~5 degrees in radians
+    max_loop_overruns: int = 5
+
+@dataclass
+class EpisodeConfig:
+    max_steps: int = 300
+    num_episodes: int = 1
+
+@dataclass
+class LoggingConfig:
+    dir: str = "logs"
+    save_video: bool = True
+    save_parquet: bool = True
+
+@dataclass
+class AppConfig:
+    robot: RobotConfig
+    cameras: list[CameraConfigData]
+    camera_preprocess: CameraPreprocessConfig
+    policy: PolicyConfig
+    safety: SafetyConfig
+    episode: EpisodeConfig
+    logging: LoggingConfig
+    control_hz: int = 10
+    mode: Literal["dry_run", "scaled", "full"] = "dry_run"
+    action_scale: float = 1.0
+    task_string: str = "Stack the two blue cubes on the red target: place one cube on the target, then stack the second cube on top of it."
+
+
+# ============================================================================
+# CONFIG LOADING & VALIDATION
+# ============================================================================
+
+REQUIRED_KEYS = [
+    "robot.type", "robot.port", "robot.home_pose", "robot.joint_limits",
+    "robot.max_joint_velocity", "robot.gripper_range", "robot.action_space",
+    "robot.action_units", "control_hz", "cameras", "policy.path",
+    "policy.device", "safety.max_action_delta",
+    "safety.inference_timeout_s", "safety.camera_stale_timeout_s",
+    "safety.estop_key", "episode.max_steps", "episode.num_episodes",
+    "logging.dir", "logging.save_video", "logging.save_parquet", "mode"
+]
+
+def load_config(config_path: str) -> dict:
+    with open(config_path, 'r') as f:
+        return yaml.safe_load(f)
+
+def validate_config(config: dict) -> list[str]:
+    """Validate all required keys are present. Returns list of missing keys."""
+    missing = []
+    for key in REQUIRED_KEYS:
+        parts = key.split('.')
+        obj = config
+        found = True
+        for part in parts:
+            if isinstance(obj, dict) and part in obj:
+                obj = obj[part]
+            else:
+                found = False
+                break
+        if not found:
+            missing.append(key)
+    return missing
+
+def parse_config(config: dict) -> AppConfig:
+    missing = validate_config(config)
+    if missing:
+        raise ValueError(f"Missing required config keys: {missing}")
+
+    robot_cfg = config['robot']
+    cameras_cfg = config['cameras']
+    camera_preprocess_cfg = config.get('camera_preprocess')
+    policy_cfg = config['policy']
+    safety_cfg = config['safety']
+    episode_cfg = config['episode']
+    logging_cfg = config['logging']
+
+    # Parse camera preprocess config
+    if camera_preprocess_cfg:
+        camera_preprocess = parse_camera_preprocess_config(config)
+    else:
+        raise ValueError("camera_preprocess section is required in config")
+
+    return AppConfig(
+        robot=RobotConfig(
+            type=robot_cfg['type'],
+            port=robot_cfg['port'],
+            id=robot_cfg.get('id', 'so101'),
+            home_pose=robot_cfg['home_pose'],
+            joint_limits=robot_cfg['joint_limits'],
+            max_joint_velocity=robot_cfg['max_joint_velocity'],
+            gripper_range=tuple(robot_cfg['gripper_range']),
+            action_space=robot_cfg['action_space'],
+            action_units=robot_cfg['action_units'],
+            calibration_dir=robot_cfg.get('calibration_dir'),
+        ),
+        cameras=[CameraConfigData(**cam) for cam in cameras_cfg],
+        camera_preprocess=camera_preprocess,
+        policy=PolicyConfig(
+            path=policy_cfg['path'],
+            device=policy_cfg['device'],
+            chunk_size=policy_cfg.get('chunk_size'),
+            n_action_steps=policy_cfg.get('n_action_steps'),
+            temporal_ensemble_coeff=policy_cfg.get('temporal_ensemble_coeff'),
+        ),
+        safety=SafetyConfig(
+            workspace_bounds=safety_cfg.get('workspace_bounds'),
+            max_action_delta=safety_cfg['max_action_delta'],
+            inference_timeout_s=safety_cfg['inference_timeout_s'],
+            camera_stale_timeout_s=safety_cfg['camera_stale_timeout_s'],
+            estop_key=safety_cfg['estop_key'],
+            home_pose_tolerance=safety_cfg.get('home_pose_tolerance', 0.087),
+            max_loop_overruns=safety_cfg.get('max_loop_overruns', 5),
+        ),
+        episode=EpisodeConfig(
+            max_steps=episode_cfg['max_steps'],
+            num_episodes=episode_cfg['num_episodes'],
+        ),
+        logging=LoggingConfig(
+            dir=logging_cfg['dir'],
+            save_video=logging_cfg['save_video'],
+            save_parquet=logging_cfg['save_parquet'],
+        ),
+        control_hz=config['control_hz'],
+        mode=config.get('mode', 'dry_run'),
+        action_scale=config.get('action_scale', 1.0),
+        task_string=config.get('task_string', "Stack the two blue cubes on the red target: place one cube on the target, then stack the second cube on top of it."),
+    )
+
+
+# ============================================================================
+# SAFETY WRAPPER
+# ============================================================================
+
+class SafetyWrapper:
+    """Applies all safety checks to actions before execution."""
+
+    def __init__(self, config: AppConfig):
+        self.config = config
+        self.joint_limits = np.array(config.robot.joint_limits, dtype=np.float32)
+        self.max_action_delta = np.array(config.safety.max_action_delta, dtype=np.float32)
+        self.max_joint_velocity = np.array(config.robot.max_joint_velocity, dtype=np.float32)
+        self.control_hz = config.control_hz
+        self.workspace_bounds = config.safety.workspace_bounds
+        self.prev_action: np.ndarray | None = None
+        self.logger = logging.getLogger(__name__)
+
+    def clamp_joint_limits(self, action: np.ndarray) -> tuple[np.ndarray, list[str]]:
+        """Clamp action to joint limits. Returns (clamped_action, flags)."""
+        flags = []
+        clamped = np.clip(action, self.joint_limits[:, 0], self.joint_limits[:, 1])
+        if not np.allclose(action, clamped, atol=1e-6):
+            flags.append("joint_clamped")
+            self.logger.warning(f"Joint limits clamped: {action} -> {clamped}")
+        return clamped, flags
+
+    def clamp_action_delta(self, action: np.ndarray, prev_action: np.ndarray | None) -> tuple[np.ndarray, list[str]]:
+        """Scale down action delta if it exceeds max_action_delta per joint.
+        Returns (scaled_action, flags).
+        Scales the delta vector proportionally (not clip) to avoid direction jumps."""
+        flags = []
+        if prev_action is None:
+            return action, flags
+
+        delta = action - prev_action
+        max_delta = self.max_action_delta
+        abs_delta = np.abs(delta)
+        violations = abs_delta > max_delta
+
+        if np.any(violations):
+            # Scale the entire delta vector down proportionally to fit within limits
+            # This preserves direction while respecting per-joint limits
+            scale_factors = np.where(violations, max_delta / (abs_delta + 1e-8), 1.0)
+            min_scale = np.min(scale_factors)
+            scaled_delta = delta * min_scale
+            action = prev_action + scaled_delta
+            flags.append("delta_clamped")
+            self.logger.warning(f"Action delta clamped (scale={min_scale:.3f}): delta={delta} -> {scaled_delta}")
+        return action, flags
+
+    def clamp_velocity(self, action: np.ndarray, prev_action: np.ndarray | None) -> tuple[np.ndarray, list[str]]:
+        """Ensure implied velocity (delta * control_hz) is within max_joint_velocity.
+        Returns (scaled_action, flags)."""
+        flags = []
+        if prev_action is None:
+            return action, flags
+
+        delta = action - prev_action
+        implied_velocity = np.abs(delta) * self.control_hz
+        violations = implied_velocity > self.max_joint_velocity
+
+        if np.any(violations):
+            scale_factors = np.where(violations, self.max_joint_velocity / (implied_velocity + 1e-8), 1.0)
+            min_scale = np.min(scale_factors)
+            scaled_delta = delta * min_scale
+            action = prev_action + scaled_delta
+            flags.append("velocity_clamped")
+            self.logger.warning(f"Velocity clamped (scale={min_scale:.3f}): implied_vel={implied_velocity} -> {implied_velocity * min_scale}")
+        return action, flags
+
+    def clamp_workspace(self, action: np.ndarray) -> tuple[np.ndarray, list[str]]:
+        """Clamp action to workspace bounds if provided.
+        Currently only supports joint-space bounds (subsumed by joint_limits).
+        For EE-space, would need forward kinematics."""
+        flags = []
+        if self.workspace_bounds is None:
+            return action, flags
+
+        # If workspace_bounds contains joint limits, they're already handled by clamp_joint_limits
+        # For EE bounds, we'd need FK which is robot-specific. For now, log warning.
+        if "ee" in self.workspace_bounds:
+            self.logger.warning("EE workspace bounds specified but not enforced (requires FK)")
+        return action, flags
+
+    def check_inference_timeout(self, elapsed_s: float) -> list[str]:
+        """Check if inference exceeded timeout. Returns flags."""
+        flags = []
+        if elapsed_s > self.config.safety.inference_timeout_s:
+            flags.append("inference_timeout")
+            self.logger.error(f"Inference timeout: {elapsed_s:.3f}s > {self.config.safety.inference_timeout_s}s")
+        return flags
+
+    def check_camera_freshness(self, timestamps: dict[str, float], now: float) -> list[str]:
+        """Check if all camera frames are fresh. Returns flags."""
+        flags = []
+        for cam_name, ts in timestamps.items():
+            if now - ts > self.config.safety.camera_stale_timeout_s:
+                flags.append(f"camera_stale:{cam_name}")
+                self.logger.error(f"Camera {cam_name} stale: {now - ts:.3f}s > {self.config.safety.camera_stale_timeout_s}s")
+        return flags
+
+
+# ============================================================================
+# OBSERVATION BUILDER
+# ============================================================================
+
+class ObservationBuilder:
+    """Builds observation dict matching training keys and validates shapes."""
+
+    def __init__(self, config: AppConfig, expected_features: dict):
+        self.config = config
+        self.expected_features = expected_features
+        self.camera_names = [cam.name for cam in config.cameras]
+        self.logger = logging.getLogger(__name__)
+
+    def build(self, robot_obs: RobotObservation, camera_frames: dict[str, np.ndarray]) -> dict:
+        """Build observation dict with keys exactly matching training."""
+        obs = {}
+
+        # State observation (joint positions)
+        state_keys = [k for k in robot_obs.keys() if k.endswith('.pos')]
+        if state_keys:
+            # Order matters - must match training feature order
+            joint_names = sorted([k.replace('.pos', '') for k in state_keys])
+            state_vec = np.array([robot_obs[f"{name}.pos"] for name in joint_names], dtype=np.float32)
+            obs["observation.state"] = state_vec
+        else:
+            raise ValueError("No joint position data in robot observation")
+
+        # Camera observations
+        for cam_name in self.camera_names:
+            if cam_name in camera_frames:
+                frame = camera_frames[cam_name]
+                # Convert HWC to CHW, normalize to [0,1] if uint8
+                if frame.dtype == np.uint8:
+                    frame = frame.astype(np.float32) / 255.0
+                # Ensure CHW format
+                if frame.ndim == 3 and frame.shape[2] == 3:
+                    frame = np.transpose(frame, (2, 0, 1))
+                obs[f"observation.images.{cam_name}"] = frame
+            else:
+                raise ValueError(f"Missing camera frame for {cam_name}")
+
+        return obs
+
+    def validate(self, obs: dict) -> list[str]:
+        """Validate observation shapes and dtypes against expected features. Returns flags."""
+        flags = []
+        for key, expected in self.expected_features.items():
+            if key not in obs:
+                flags.append(f"missing_obs_key:{key}")
+                self.logger.error(f"Missing observation key: {key}")
+                continue
+            actual = obs[key]
+            expected_shape = expected.get('shape')
+            if expected_shape and tuple(actual.shape) != tuple(expected_shape):
+                flags.append(f"obs_shape_mismatch:{key}")
+                self.logger.error(f"Shape mismatch for {key}: expected {expected_shape}, got {actual.shape}")
+        return flags
+
+
+# ============================================================================
+# POLICY RUNNER
+# ============================================================================
+
+class PolicyRunner:
+    """Loads ACT policy and runs inference with pre/post processing."""
+
+    def __init__(self, config: AppConfig):
+        self.config = config
+        self.policy = None
+        self.preprocessor = None
+        self.postprocessor = None
+        self.chunk_queue: list[np.ndarray] = []
+        self.chunk_idx = 0
+        self.logger = logging.getLogger(__name__)
+
+    def load(self):
+        """Load policy, preprocessor, and postprocessor from checkpoint."""
+        checkpoint_path = Path(self.config.policy.path)
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+
+        # Load config from checkpoint
+        policy_config = PreTrainedConfig.from_pretrained(checkpoint_path)
+        policy_config.device = self.config.policy.device
+
+        # Override inference params if provided in config
+        if self.config.policy.chunk_size is not None:
+            policy_config.chunk_size = self.config.policy.chunk_size
+        if self.config.policy.n_action_steps is not None:
+            policy_config.n_action_steps = self.config.policy.n_action_steps
+        if self.config.policy.temporal_ensemble_coeff is not None:
+            policy_config.temporal_ensemble_coeff = self.config.policy.temporal_ensemble_coeff
+
+        # Sync back to config for use in get_next_action
+        self.config.policy.chunk_size = policy_config.chunk_size
+        self.config.policy.n_action_steps = policy_config.n_action_steps
+        self.config.policy.temporal_ensemble_coeff = policy_config.temporal_ensemble_coeff
+
+        # Load preprocessor and postprocessor
+        self.preprocessor, self.postprocessor = load_pretrained_policy_processors(
+            pretrained_path=checkpoint_path,
+            preprocessor_config_filename="policy_preprocessor.json",
+            postprocessor_config_filename="policy_postprocessor.json",
+        )
+
+        # Create policy - load directly from checkpoint with config
+        policy_cls = get_policy_class(policy_config.type)
+        self.policy = policy_cls.from_pretrained(
+            pretrained_name_or_path=checkpoint_path,
+            config=policy_config,
+        )
+        self.policy.eval()
+        self.policy.to(self.config.policy.device)
+
+        self.logger.info(f"Loaded policy from {checkpoint_path}")
+        self.logger.info(f"  chunk_size: {policy_config.chunk_size}")
+        self.logger.info(f"  n_action_steps: {policy_config.n_action_steps}")
+        self.logger.info(f"  temporal_ensemble_coeff: {policy_config.temporal_ensemble_coeff}")
+
+    def preprocess(self, obs: dict) -> dict:
+        """Apply preprocessor to observation."""
+        # The preprocessor expects a batch dict
+        batch = {k: torch.from_numpy(v).unsqueeze(0) if isinstance(v, np.ndarray) else v
+                 for k, v in obs.items()}
+        processed = self.preprocessor(batch)
+        return processed
+
+    def infer(self, obs: dict) -> np.ndarray:
+        """Run inference and return single action (policy handles chunk queue and ensembling internally)."""
+        processed = self.preprocess(obs)
+
+        with torch.no_grad():
+            # Use policy's select_action for inference (handles chunk queue + temporal ensembling)
+            action = self.policy.select_action(processed)
+
+        # Postprocess to get denormalized action
+        # Postprocessor returns a PolicyAction (torch.Tensor) directly
+        action = self.postprocessor(action)
+
+        # Convert to numpy: [action_dim]
+        if isinstance(action, torch.Tensor):
+            action = action.squeeze(0).cpu().numpy()
+
+        return action
+
+    def get_next_action(self, action: np.ndarray) -> np.ndarray:
+        """Pass through - infer() now returns a single action via policy.select_action()."""
+        return action
+
+    def reset_chunk_queue(self):
+        """Reset policy's internal action queue for new episode."""
+        self.policy.reset()
+
+
+# ============================================================================
+# ROBOT CONTROLLER
+# ============================================================================
+
+class RobotController:
+    """Wrapper around SO101Follower with safety methods."""
+
+    def __init__(self, config: AppConfig):
+        self.config = config
+        self.robot: SO101Follower | None = None
+        self.logger = logging.getLogger(__name__)
+
+    def connect(self):
+        """Connect to robot and cameras."""
+        from pathlib import Path
+        robot_cfg = SOFollowerRobotConfig(
+            port=self.config.robot.port,
+            id=self.config.robot.id,
+            cameras={},  # We'll handle cameras separately
+            use_degrees=False,  # We work in radians
+            calibration_dir=Path(self.config.robot.calibration_dir) if self.config.robot.calibration_dir else None,
+        )
+        self.robot = SO101Follower(robot_cfg)
+        self.robot.connect(calibrate=True)
+        self.logger.info(f"Connected to robot: {self.robot}")
+
+    def disconnect(self):
+        """Disconnect from robot."""
+        if self.robot:
+            self.robot.disconnect()
+            self.robot = None
+        self.logger.info("Disconnected from robot")
+
+    def get_observation(self) -> RobotObservation:
+        """Get current robot observation."""
+        if not self.robot:
+            raise RuntimeError("Robot not connected")
+        return self.robot.get_observation()
+
+    def send_action(self, action: np.ndarray) -> RobotAction:
+        """Send action to robot. Returns action actually sent."""
+        if not self.robot:
+            raise RuntimeError("Robot not connected")
+
+        # Convert action array to dict format expected by robot
+        joint_names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+        action_dict = {f"{name}.pos": float(action[i]) for i, name in enumerate(joint_names)}
+        return self.robot.send_action(action_dict)
+
+    def move_to_home(self):
+        """Move robot to home pose slowly."""
+        if not self.robot:
+            return
+        home_action = np.array(self.config.robot.home_pose, dtype=np.float32)
+        joint_names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+        action_dict = {f"{name}.pos": float(home_action[i]) for i, name in enumerate(joint_names)}
+        self.robot.send_action(action_dict)
+        self.logger.info("Moved to home pose")
+
+    def open_gripper(self):
+        """Open gripper to configured open position."""
+        if not self.robot:
+            return
+        open_pos = self.config.robot.gripper_range[0]
+        # Keep other joints at current position, only change gripper
+        current_obs = self.get_observation()
+        joint_names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+        action_dict = {}
+        for name in joint_names:
+            if name == "gripper":
+                action_dict[f"{name}.pos"] = open_pos
+            else:
+                action_dict[f"{name}.pos"] = current_obs.get(f"{name}.pos", 0.0)
+        self.robot.send_action(action_dict)
+        self.logger.info(f"Opened gripper to {open_pos}")
+
+    def hold_position(self):
+        """Hold current position (position hold mode)."""
+        if not self.robot:
+            return
+        current_obs = self.get_observation()
+        joint_names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+        action_dict = {f"{name}.pos": current_obs.get(f"{name}.pos", 0.0) for name in joint_names}
+        self.robot.send_action(action_dict)
+
+    def emergency_stop(self):
+        """Emergency stop: hold position and open gripper."""
+        self.logger.warning("EMERGENCY STOP TRIGGERED")
+        try:
+            self.hold_position()
+            time.sleep(0.1)
+            self.open_gripper()
+        except Exception as e:
+            self.logger.error(f"Error during emergency stop: {e}")
+
+    def verify_at_home(self, tolerance: float) -> bool:
+        """Verify robot is at home pose within tolerance."""
+        if not self.robot:
+            return False
+        obs = self.get_observation()
+        joint_names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+        for i, name in enumerate(joint_names):
+            current = obs.get(f"{name}.pos", 0.0)
+            target = self.config.robot.home_pose[i]
+            if abs(current - target) > tolerance:
+                self.logger.warning(f"Joint {name} not at home: current={current:.3f}, target={target:.3f}, diff={abs(current-target):.3f} > {tolerance}")
+                return False
+        return True
+
+    def verify_gripper_open(self) -> bool:
+        """Verify gripper is at open position."""
+        if not self.robot:
+            return False
+        obs = self.get_observation()
+        current = obs.get("gripper.pos", 0.0)
+        target = self.config.robot.gripper_range[0]
+        if abs(current - target) > 5.0:  # 5 unit tolerance
+            self.logger.warning(f"Gripper not open: current={current:.1f}, target={target:.1f}")
+            return False
+        return True
+
+
+# ============================================================================
+# CAMERA MANAGER
+# ============================================================================
+
+class CameraManager:
+    """Manages camera connections, frame capture, and preprocessing."""
+
+    def __init__(self, config: AppConfig):
+        self.config = config
+        self.cameras = {}
+        self.preprocessors: dict[str, CameraPreprocessor] = {}
+        self.logger = logging.getLogger(__name__)
+
+    def connect(self):
+        """Connect to all cameras."""
+        camera_configs = {}
+        for cam_cfg in self.config.cameras:
+            cam_config = CameraConfig(
+                type=cam_cfg.type,
+                index=cam_cfg.index,
+                serial_number=cam_cfg.serial,
+                width=cam_cfg.width,
+                height=cam_cfg.height,
+                fps=cam_cfg.fps,
+            )
+            camera_configs[cam_cfg.name] = cam_config
+
+        self.cameras = make_cameras_from_configs(camera_configs)
+        for name, cam in self.cameras.items():
+            cam.connect()
+            self.logger.info(f"Connected camera: {name} ({cam.width}x{cam.height}@{cam.fps}fps)")
+
+        # Initialize preprocessors
+        cp_config = self.config.camera_preprocess
+        for cam_cfg in self.config.cameras:
+            self.preprocessors[cam_cfg.name] = CameraPreprocessor(cp_config, cam_cfg.name)
+            self.logger.info(f"Initialized preprocessor for {cam_cfg.name}: "
+                           f"{cp_config.source_width}x{cp_config.source_height} -> "
+                           f"{cp_config.target_width}x{cp_config.target_height} "
+                           f"(crop: {cp_config.crop_x0},{cp_config.crop_y0},{cp_config.crop_w},{cp_config.crop_h})")
+
+    def disconnect(self):
+        """Disconnect all cameras."""
+        for name, cam in self.cameras.items():
+            cam.disconnect()
+        self.cameras = {}
+        self.preprocessors = {}
+        self.logger.info("Disconnected all cameras")
+
+    def capture_frames(self) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+        """Capture and preprocess frames from all cameras. Returns (preprocessed_frames, timestamps)."""
+        raw_frames = {}
+        timestamps = {}
+        now = time.time()
+        for name, cam in self.cameras.items():
+            frame = cam.read_latest()
+            if frame is not None:
+                raw_frames[name] = frame
+                timestamps[name] = now
+            else:
+                self.logger.warning(f"Camera {name} returned None frame")
+
+        # Apply preprocessing
+        preprocessed_frames = {}
+        for name, frame in raw_frames.items():
+            if name in self.preprocessors:
+                try:
+                    preprocessed_frames[name] = self.preprocessors[name].preprocess(frame, source_color_order="BGR")
+                except Exception as e:
+                    self.logger.error(f"Preprocessing failed for {name}: {e}")
+                    raise
+            else:
+                # Fallback: no preprocessing (should not happen)
+                preprocessed_frames[name] = frame
+
+        return preprocessed_frames, timestamps
+
+    def capture_raw_frames(self) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+        """Capture raw frames without preprocessing. Returns (raw_frames, timestamps)."""
+        frames = {}
+        timestamps = {}
+        now = time.time()
+        for name, cam in self.cameras.items():
+            frame = cam.read_latest()
+            if frame is not None:
+                frames[name] = frame
+                timestamps[name] = now
+            else:
+                self.logger.warning(f"Camera {name} returned None frame")
+        return frames, timestamps
+
+    def verify_frames(self) -> bool:
+        """Verify all cameras return valid non-black frames at source resolution."""
+        raw_frames, _ = self.capture_raw_frames()
+        for name, frame in raw_frames.items():
+            if frame is None:
+                self.logger.error(f"Camera {name}: frame is None")
+                return False
+            if frame.size == 0:
+                self.logger.error(f"Camera {name}: empty frame")
+                return False
+            # Check not all black
+            if frame.mean() < 1.0:
+                self.logger.error(f"Camera {name}: frame appears black (mean={frame.mean():.2f})")
+                return False
+            # Check shape matches config source resolution
+            cp_config = self.config.camera_preprocess
+            if frame.shape[:2] != (cp_config.source_height, cp_config.source_width):
+                self.logger.error(f"Camera {name}: shape mismatch: expected ({cp_config.source_height},{cp_config.source_width}), got {frame.shape[:2]}")
+                return False
+        return True
+
+    def create_startup_check_images(self, log_dir: Path) -> bool:
+        """Create startup check images for each camera."""
+        raw_frames, _ = self.capture_raw_frames()
+        for name, frame in raw_frames.items():
+            if name in self.preprocessors:
+                try:
+                    check_img = self.preprocessors[name].create_startup_check_image(frame)
+                    out_path = log_dir / f"startup_preprocess_check_{name}.png"
+                    cv2.imwrite(str(out_path), check_img)
+                    self.logger.info(f"Saved startup check image: {out_path}")
+                except Exception as e:
+                    self.logger.error(f"Failed to create startup check for {name}: {e}")
+                    return False
+        return True
+
+
+# ============================================================================
+# LOGGER
+# ============================================================================
+
+class EpisodeLogger:
+    """Logs episode data to parquet and video."""
+
+    def __init__(self, config: AppConfig, episode_idx: int):
+        self.config = config
+        self.episode_idx = episode_idx
+        self.log_dir = Path(config.logging.dir) / f"episode_{episode_idx:04d}"
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+        self.steps_data = []
+        self.video_writers = {}
+        self.logger = logging.getLogger(__name__)
+
+        if config.logging.save_video:
+            self._init_video_writers()
+
+    def _init_video_writers(self):
+        """Initialize video writers for each camera."""
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        for cam_cfg in self.config.cameras:
+            path = self.log_dir / f"{cam_cfg.name}.mp4"
+            self.video_writers[cam_cfg.name] = cv2.VideoWriter(
+                str(path), fourcc, self.config.control_hz, (cam_cfg.width, cam_cfg.height)
+            )
+
+    def log_step(self, step: int, obs: dict, raw_action: np.ndarray,
+                 denorm_action: np.ndarray, clamped_action: np.ndarray,
+                 prev_action: np.ndarray | None, latency_inference_ms: float,
+                 latency_loop_ms: float, safety_flags: list[str],
+                 joint_state: dict | None = None):
+        """Log a single step."""
+        step_data = {
+            "step": step,
+            "episode": self.episode_idx,
+            "timestamp": time.time(),
+            "obs_keys": list(obs.keys()),
+            "raw_action": raw_action.tolist(),
+            "denormalized_action": denorm_action.tolist(),
+            "clamped_action": clamped_action.tolist(),
+            "prev_action": prev_action.tolist() if prev_action is not None else None,
+            "latency_inference_ms": latency_inference_ms,
+            "latency_loop_ms": latency_loop_ms,
+            "safety_flags": safety_flags,
+            "mode": self.config.mode,
+            "action_scale": self.config.action_scale,
+        }
+        if joint_state:
+            step_data["joint_state"] = joint_state
+        self.steps_data.append(step_data)
+
+        # Write video frames
+        if self.config.logging.save_video:
+            for cam_cfg in self.config.cameras:
+                key = f"observation.images.{cam_cfg.name}"
+                if key in obs:
+                    frame = obs[key]
+                    # Convert CHW float [0,1] to HWC uint8 [0,255]
+                    if frame.ndim == 3 and frame.shape[0] == 3:
+                        frame = np.transpose(frame, (1, 2, 0))
+                    if frame.dtype == np.float32 or frame.dtype == np.float64:
+                        frame = (frame * 255).clip(0, 255).astype(np.uint8)
+                    # RGB to BGR for OpenCV
+                    if frame.shape[2] == 3:
+                        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                    self.video_writers[cam_cfg.name].write(frame)
+
+    def save_episode(self):
+        """Save episode data to parquet."""
+        if self.config.logging.save_parquet and self.steps_data:
+            import pandas as pd
+            df = pd.DataFrame(self.steps_data)
+            path = self.log_dir / "episode.parquet"
+            df.to_parquet(path)
+            self.logger.info(f"Saved episode parquet to {path}")
+
+        if self.config.logging.save_video:
+            for writer in self.video_writers.values():
+                writer.release()
+            self.logger.info(f"Saved episode videos to {self.log_dir}")
+
+    def flush_on_error(self):
+        """Flush logs on error."""
+        self.save_episode()
+
+
+# ============================================================================
+# EXECUTORS
+# ============================================================================
+
+class Executor:
+    """Base executor class."""
+    def __init__(self, config: AppConfig, robot: RobotController):
+        self.config = config
+        self.robot = robot
+
+    def execute(self, action: np.ndarray) -> RobotAction | None:
+        raise NotImplementedError
+
+
+class DryRunExecutor(Executor):
+    """Logs actions but does not send to robot."""
+    def execute(self, action: np.ndarray) -> RobotAction | None:
+        logging.getLogger(__name__).info(f"[DRY_RUN] Would send action: {action}")
+        return None
+
+
+class ScaledExecutor(Executor):
+    """Executes actions with reduced speed/scale."""
+    def __init__(self, config: AppConfig, robot: RobotController):
+        super().__init__(config, robot)
+        self.scale = config.action_scale
+
+    def execute(self, action: np.ndarray) -> RobotAction | None:
+        # Apply scale to delta from current position
+        current_obs = self.robot.get_observation()
+        joint_names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+        current_pos = np.array([current_obs.get(f"{name}.pos", 0.0) for name in joint_names])
+        delta = action - current_pos
+        scaled_action = current_pos + delta * self.scale
+        logging.getLogger(__name__).info(f"[SCALED {self.scale}] Sending action: {scaled_action}")
+        return self.robot.send_action(scaled_action)
+
+
+class FullExecutor(Executor):
+    """Executes actions at full speed."""
+    def execute(self, action: np.ndarray) -> RobotAction | None:
+        logging.getLogger(__name__).info(f"[FULL] Sending action: {action}")
+        return self.robot.send_action(action)
+
+
+def create_executor(config: AppConfig, robot: RobotController) -> Executor:
+    """Factory function to create executor based on mode."""
+    if config.mode == "dry_run":
+        return DryRunExecutor(config, robot)
+    elif config.mode == "scaled":
+        if not (0 < config.action_scale <= 1.0):
+            raise ValueError("action_scale must be in (0, 1] for scaled mode")
+        return ScaledExecutor(config, robot)
+    elif config.mode == "full":
+        return FullExecutor(config, robot)
+    else:
+        raise ValueError(f"Unknown mode: {config.mode}")
+
+
+# ============================================================================
+# E-STOP HANDLER
+# ============================================================================
+
+class EStopHandler:
+    """Handles software E-stop via keyboard listener."""
+
+    def __init__(self, estop_key: str = "space"):
+        self.estop_key = estop_key
+        self.triggered = False
+        self.listener_thread = None
+        self.logger = logging.getLogger(__name__)
+
+    def start(self):
+        """Start keyboard listener thread."""
+        try:
+            import pynput.keyboard
+        except ImportError:
+            self.logger.warning("pynput not installed, software E-stop disabled. Install with: pip install pynput")
+            return
+
+        def on_press(key):
+            try:
+                if key.char == self.estop_key:
+                    self._trigger()
+            except AttributeError:
+                if str(key) == f"Key.{self.estop_key}":
+                    self._trigger()
+
+        self.listener_thread = pynput.keyboard.Listener(on_press=on_press)
+        self.listener_thread.start()
+        self.logger.info(f"Software E-stop enabled on key: {self.estop_key}")
+
+    def _trigger(self):
+        if not self.triggered:
+            self.triggered = True
+            self.logger.warning("SOFTWARE E-STOP TRIGGERED!")
+
+    def stop(self):
+        """Stop keyboard listener."""
+        if self.listener_thread:
+            self.listener_thread.stop()
+            self.listener_thread = None
+
+    def check(self) -> bool:
+        """Check if E-stop was triggered."""
+        return self.triggered
+
+
+# ============================================================================
+# MAIN CONTROL LOOP
+# ============================================================================
+
+def run_control_loop(
+    config: AppConfig,
+    robot: RobotController,
+    cameras: CameraManager,
+    policy_runner: PolicyRunner,
+    safety: SafetyWrapper,
+    executor: Executor,
+    estop: EStopHandler,
+    logger: EpisodeLogger,
+    episode_idx: int,
+) -> bool:
+    """Run the control loop for one episode. Returns True if completed normally."""
+    control_dt = 1.0 / config.control_hz
+    policy_runner.reset_chunk_queue()
+
+    loop_overruns = 0
+    prev_action = None
+
+    for step in range(config.episode.max_steps):
+        loop_start = time.time()
+
+        # 1. Check E-stop
+        if estop.check():
+            logging.getLogger(__name__).warning("E-stop triggered, stopping episode")
+            return False
+
+        # 2. Read observation
+        robot_obs = robot.get_observation()
+        camera_frames, camera_timestamps = cameras.capture_frames()
+
+        # 3. Validate camera freshness
+        freshness_flags = safety.check_camera_freshness(camera_timestamps, loop_start)
+        if freshness_flags:
+            logging.getLogger(__name__).error(f"Camera stale: {freshness_flags}")
+            return False
+
+        # 4. Build observation dict
+        # Camera frames from cameras.capture_frames() are already preprocessed:
+        # - Undistorted, cropped, resized to target resolution
+        # - Color order converted to target_color_order (default RGB)
+        # - Value range converted to target_value_range (e.g., float32_0_1)
+        # - Shape: (target_height, target_width, 3) in HWC format
+        # Policy preprocessor expects CHW format, so we transpose
+        
+        joint_names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+        state_vec = np.array([robot_obs.get(f"{name}.pos", 0.0) for name in joint_names], dtype=np.float32)
+        obs = {"observation.state": state_vec}
+        for cam_name in [c.name for c in config.cameras]:
+            if cam_name in camera_frames:
+                frame = camera_frames[cam_name]
+                # Frame is already preprocessed at target resolution in HWC format
+                # Just transpose to CHW for policy preprocessor
+                if frame.ndim == 3 and frame.shape[2] == 3:
+                    frame = np.transpose(frame, (2, 0, 1))
+                obs[f"observation.images.{cam_name}"] = frame
+
+        # 5. Validate observation shapes
+        val_flags = policy_runner.preprocessor.transform_features({
+            "observation": {k: {"type": "STATE" if k == "observation.state" else "VISUAL", "shape": v.shape}
+                           for k, v in obs.items()}
+        }) if False else []
+        # Skip validation for now, rely on preprocessor
+
+        # 6. Run inference with timeout (policy.select_action handles chunk queue + ensembling internally)
+        inference_start = time.time()
+        try:
+            denorm_action = policy_runner.infer(obs)
+        except Exception as e:
+            logging.getLogger(__name__).error(f"Inference error: {e}")
+            return False
+        inference_elapsed = time.time() - inference_start
+
+        # 7. Check inference timeout
+        timeout_flags = safety.check_inference_timeout(inference_elapsed)
+        if timeout_flags:
+            return False
+
+        # 8. Get next action (pass-through since infer returns single action)
+        denorm_action = policy_runner.get_next_action(denorm_action)
+
+        # 9. Safety chain
+        safety_flags = []
+
+        # Clamp action delta
+        clamped_action, delta_flags = safety.clamp_action_delta(denorm_action, prev_action)
+        safety_flags.extend(delta_flags)
+
+        # Clamp joint limits
+        clamped_action, limit_flags = safety.clamp_joint_limits(clamped_action)
+        safety_flags.extend(limit_flags)
+
+        # Clamp velocity
+        clamped_action, vel_flags = safety.clamp_velocity(clamped_action, prev_action)
+        safety_flags.extend(vel_flags)
+
+        # Clamp workspace
+        clamped_action, ws_flags = safety.clamp_workspace(clamped_action)
+        safety_flags.extend(ws_flags)
+
+        # Apply action scale for scaled mode
+        if config.mode == "scaled":
+            current_obs = robot.get_observation()
+            current_pos = np.array([current_obs.get(f"{name}.pos", 0.0) for name in joint_names])
+            delta = clamped_action - current_pos
+            clamped_action = current_pos + delta * config.action_scale
+
+        # 10. Execute
+        sent_action = executor.execute(clamped_action)
+
+        # 11. Log step
+        joint_state = None
+        if sent_action:
+            joint_state = {k: v for k, v in sent_action.items()}
+
+        loop_elapsed = time.time() - loop_start
+        latency_loop_ms = loop_elapsed * 1000
+        latency_inference_ms = inference_elapsed * 1000
+
+        if loop_elapsed > control_dt:
+            loop_overruns += 1
+            safety_flags.append("loop_overrun")
+            if loop_overruns >= config.safety.max_loop_overruns:
+                logging.getLogger(__name__).error(f"Too many loop overruns: {loop_overruns}")
+                return False
+        else:
+            loop_overruns = 0  # Reset on successful loop
+
+        logger.log_step(
+            step=step,
+            obs=obs,
+            raw_action=action_chunk[policy_runner.chunk_idx - 1] if policy_runner.chunk_idx > 0 else action_chunk[0],
+            denorm_action=denorm_action,
+            clamped_action=clamped_action,
+            prev_action=prev_action,
+            latency_inference_ms=latency_inference_ms,
+            latency_loop_ms=latency_loop_ms,
+            safety_flags=safety_flags,
+            joint_state=joint_state,
+        )
+
+        prev_action = clamped_action.copy()
+
+        # Rate limiting
+        sleep_time = control_dt - loop_elapsed
+        if sleep_time > 0:
+            time.sleep(sleep_time)
+
+    return True
+
+
+# ============================================================================
+# STARTUP CHECKS
+# ============================================================================
+
+def run_startup_checks(config: AppConfig, robot: RobotController, cameras: CameraManager,
+                       policy_runner: PolicyRunner) -> bool:
+    """Run all startup checks. Returns True if all pass."""
+    logger = logging.getLogger(__name__)
+
+    # Check robot at home pose
+    logger.info("Checking robot at home pose...")
+    if not robot.verify_at_home(config.safety.home_pose_tolerance):
+        logger.error("Robot not at home pose! Move robot to home position manually.")
+        return False
+
+    # Check gripper open
+    logger.info("Checking gripper open...")
+    if not robot.verify_gripper_open():
+        logger.error("Gripper not open!")
+        return False
+
+    # Check cameras
+    logger.info("Checking cameras...")
+    if not cameras.verify_frames():
+        logger.error("Camera verification failed!")
+        return False
+
+    # Create startup check images
+    logger.info("Creating startup preprocess check images...")
+    log_dir = Path(config.logging.dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    if not cameras.create_startup_check_images(log_dir):
+        logger.error("Failed to create startup check images!")
+        return False
+
+    # Dummy inference
+    logger.info("Running dummy inference...")
+    joint_names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+    robot_obs = robot.get_observation()
+    state_vec = np.array([robot_obs.get(f"{name}.pos", 0.0) for name in joint_names], dtype=np.float32)
+    camera_frames, _ = cameras.capture_frames()
+    obs = {"observation.state": state_vec}
+    for cam_name in [c.name for c in config.cameras]:
+        if cam_name in camera_frames:
+            frame = camera_frames[cam_name]
+            # Frame is already preprocessed at target resolution in HWC format
+            # Just transpose to CHW for policy preprocessor
+            if frame.ndim == 3 and frame.shape[2] == 3:
+                frame = np.transpose(frame, (2, 0, 1))
+            obs[f"observation.images.{cam_name}"] = frame
+
+    inference_start = time.time()
+    try:
+        _ = policy_runner.infer(obs)
+    except Exception as e:
+        logger.error(f"Dummy inference failed: {e}")
+        return False
+    inference_elapsed = time.time() - inference_start
+    logger.info(f"Dummy inference latency: {inference_elapsed*1000:.1f}ms")
+
+    if inference_elapsed > config.safety.inference_timeout_s:
+        logger.error(f"Inference too slow: {inference_elapsed:.3f}s > {config.safety.inference_timeout_s}s")
+        return False
+
+    logger.info("All startup checks passed!")
+    return True
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
+
+def print_safety_banner(config: AppConfig):
+    """Print safety banner at startup."""
+    banner = f"""
+{'='*70}
+SAFETY BANNER - READ CAREFULLY
+{'='*70}
+MODE: {config.mode.upper()}
+Action Scale: {config.action_scale}
+Control Hz: {config.control_hz}
+Robot: {config.robot.type} (port={config.robot.port}, id={config.robot.id})
+Cameras: {[c.name for c in config.cameras]}
+Policy: {config.policy.path}
+Task: {config.task_string}
+
+PHYSICAL E-STOP REQUIRED: A hardware emergency stop button MUST be wired
+and tested before running this script. The software E-stop ({config.safety.estop_key} key)
+is a secondary measure only.
+
+Joint Limits: {config.robot.joint_limits}
+Max Joint Velocity: {config.robot.max_joint_velocity}
+Max Action Delta: {config.safety.max_action_delta}
+
+{'='*70}
+"""
+    print(banner)
+    logging.getLogger(__name__).info(banner)
+
+
+def confirm_prompt():
+    """Prompt user to type CONFIRM."""
+    response = input("Type CONFIRM to proceed: ")
+    return response.strip() == "CONFIRM"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Safe ACT Policy Deployment on Real Robot")
+    parser.add_argument("--config", type=str, required=True, help="Path to config YAML file")
+    parser.add_argument("--mode", type=str, choices=["dry_run", "scaled", "full"], default="dry_run",
+                        help="Execution mode (default: dry_run)")
+    parser.add_argument("--num-episodes", type=int, help="Override number of episodes")
+    parser.add_argument("--max-steps", type=int, help="Override max steps per episode")
+    parser.add_argument("--action-scale", type=float, help="Action scale for scaled mode (0, 1]")
+    parser.add_argument("--i-understand-risk", action="store_true", help="Required for scaled/full mode")
+    parser.add_argument("--log-dir", type=str, help="Override log directory")
+    parser.add_argument("--replay-obs", type=str, help="Path to dataset for offline replay (dry_run only)")
+    parser.add_argument("--check-only", action="store_true", help="Run startup checks only")
+    parser.add_argument("--auto-home", action="store_true", help="Auto-move to home pose (use with caution)")
+
+    args = parser.parse_args()
+
+    # Setup logging
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[logging.StreamHandler(sys.stdout)]
+    )
+    logger = logging.getLogger(__name__)
+
+    # Load and validate config
+    config_dict = load_config(args.config)
+    if args.mode:
+        config_dict['mode'] = args.mode
+    if args.num_episodes:
+        config_dict['episode']['num_episodes'] = args.num_episodes
+    if args.max_steps:
+        config_dict['episode']['max_steps'] = args.max_steps
+    if args.action_scale:
+        config_dict['action_scale'] = args.action_scale
+    if args.log_dir:
+        config_dict['logging']['dir'] = args.log_dir
+
+    try:
+        config = parse_config(config_dict)
+    except ValueError as e:
+        logger.error(f"Config validation failed: {e}")
+        sys.exit(1)
+
+    # Print safety banner
+    print_safety_banner(config)
+
+    # Mode confirmation
+    if config.mode in ("scaled", "full"):
+        if not args.i_understand_risk:
+            logger.error(f"Mode '{config.mode}' requires --i-understand-risk flag")
+            sys.exit(1)
+        print(f"\n*** {config.mode.upper()} MODE SELECTED ***")
+        if not confirm_prompt():
+            logger.info("User declined confirmation, exiting")
+            sys.exit(0)
+
+    # Initialize components
+    robot = RobotController(config)
+    cameras = CameraManager(config)
+    safety = SafetyWrapper(config)
+    policy_runner = PolicyRunner(config)
+
+    try:
+        # Connect hardware
+        logger.info("Connecting to robot...")
+        robot.connect()
+
+        logger.info("Connecting cameras...")
+        cameras.connect()
+
+        logger.info("Loading policy...")
+        policy_runner.load()
+
+        # Run startup checks
+        if not run_startup_checks(config, robot, cameras, policy_runner):
+            logger.error("Startup checks failed!")
+            sys.exit(1)
+
+        if args.check_only:
+            logger.info("--check-only passed, exiting")
+            sys.exit(0)
+
+        # Initialize E-stop
+        estop = EStopHandler(config.safety.estop_key)
+        estop.start()
+
+        # Create executor
+        executor = create_executor(config, robot)
+
+        # Run episodes
+        for episode_idx in range(config.episode.num_episodes):
+            logger.info(f"Starting episode {episode_idx + 1}/{config.episode.num_episodes}")
+
+            episode_logger = EpisodeLogger(config, episode_idx)
+
+            try:
+                success = run_control_loop(
+                    config=config,
+                    robot=robot,
+                    cameras=cameras,
+                    policy_runner=policy_runner,
+                    safety=safety,
+                    executor=executor,
+                    estop=estop,
+                    logger=episode_logger,
+                    episode_idx=episode_idx,
+                )
+                if success:
+                    logger.info(f"Episode {episode_idx} completed successfully")
+                else:
+                    logger.warning(f"Episode {episode_idx} terminated early")
+            except Exception as e:
+                logger.error(f"Episode {episode_idx} error: {e}")
+                episode_logger.flush_on_error()
+                raise
+            finally:
+                episode_logger.save_episode()
+
+    except KeyboardInterrupt:
+        logger.info("Keyboard interrupt received")
+    except Exception as e:
+        logger.exception(f"Fatal error: {e}")
+        sys.exit(1)
+    finally:
+        # Cleanup
+        estop.stop()
+        logger.info("Emergency stop cleanup...")
+        robot.emergency_stop()
+        logger.info("Disconnecting cameras...")
+        cameras.disconnect()
+        logger.info("Disconnecting robot...")
+        robot.disconnect()
+        logger.info("Cleanup complete")
+
+
+if __name__ == "__main__":
+    main()

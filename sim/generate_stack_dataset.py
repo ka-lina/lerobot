@@ -143,12 +143,26 @@ class Sampler:
         a = self.args
         lo = np.array([a.x_min, a.y_min]); hi = np.array([a.x_max, a.y_max])
         target_half = self.scene.target_half[:2]
+        edge_bias = float(getattr(a, "edge_bias", 0.0))
+
+        def draw_xy() -> np.ndarray:
+            # Targeted coverage: with prob. edge_bias, push one coordinate
+            # into an outer 20% band (workspace edges are under-sampled by
+            # visibility/base-clearance rejection and hardest to reach).
+            xy = rng.uniform(lo, hi)
+            if edge_bias > 0 and rng.random() < edge_bias:
+                axis = int(rng.integers(0, 2))
+                frac = rng.uniform(0.0, 0.2)
+                if rng.random() < 0.5:
+                    frac = 1.0 - frac
+                xy[axis] = lo[axis] + frac * (hi[axis] - lo[axis])
+            return xy
 
         def far_from_base(xy) -> bool:
             return float(np.linalg.norm(np.asarray(xy) - self.base_xy)) >= a.base_clearance
 
         for _ in range(200):
-            target_xy = rng.uniform(lo, hi)
+            target_xy = draw_xy()
             if not far_from_base(target_xy) or not self._visible(
                     target_xy, self.target_z_top, a.target_vis_margin):
                 continue
@@ -163,7 +177,7 @@ class Sampler:
             for _i in range(2):
                 placed = None
                 for _try in range(100):
-                    cxy = rng.uniform(lo, hi)
+                    cxy = draw_xy()
                     if not far_from_base(cxy) or not target_clear(cxy):
                         continue
                     if not self._visible(cxy, self.cube_z, a.vis_margin):
@@ -368,6 +382,14 @@ def collect_one(task_seed: int, attempt_budget: int) -> dict:
         if reason is None and not args.no_probe:
             if not probe_ok(scene, home, cube_xyzs, target_xyz, pargs):
                 reason = "ik-probe"
+        # Recovery demos: deterministic per (task_seed, attempt) stream,
+        # independent of placements/colours. Mutates the worker-local pargs
+        # (one collect_one runs at a time per process).
+        rec_rng = np.random.default_rng(np.random.SeedSequence(
+            [int(task_seed) % (2 ** 32), 0xDEC0DE, attempt]))
+        recovery_this = bool(args.recovery_fraction > 0
+                             and rec_rng.random() < args.recovery_fraction)
+        pargs.recovery_enabled = recovery_this
         if reason is None:
             try:
                 waypoints, goals = gst.plan_trajectory(
@@ -406,6 +428,7 @@ def collect_one(task_seed: int, attempt_budget: int) -> dict:
                                 "target_m": np.round(target_xyz, 4).tolist(),
                                 "metrics": metrics, "goals": goals,
                                 "waypoints": waypoints,
+                                "recovery": bool(recovery_this),
                                 "n_frames": int(len(states))}}
         fail_rec = {"task_seed": task_seed, "attempt": attempt, "reason": reason,
                     "placement": asdict(placement), "colors": colors_rec,
@@ -504,6 +527,19 @@ def main() -> int:
     ap.add_argument("--closed-rad", type=float, default=defaults["closed_rad"])
     ap.add_argument("--duration-scale", type=float, default=1.0)
     ap.add_argument("--roll-pref", type=float, default=0.0)
+    ap.add_argument("--grasp-duration-scale", type=float, default=1.0,
+                    help="slow down precision stages (descend/grasp/lower/release) "
+                         "by this factor; >1 = more frames per grasp (default 1.0)")
+    ap.add_argument("--recovery-fraction", type=float, default=0.0,
+                    help="fraction of episodes whose first grasp per cube is a "
+                         "scripted miss + retreat + re-grasp (0 = off; try 0.2-0.3)")
+    ap.add_argument("--recovery-offset", type=float, default=0.04,
+                    help="recovery miss offset in +x, m (default 0.04: clears the "
+                         "4 cm cube footprint so the miss closes on empty air; "
+                         "0.02 was verified to push the cube instead)")
+    ap.add_argument("--edge-bias", type=float, default=0.0,
+                    help="prob. of pushing a sampled target/cube coordinate into "
+                         "an outer 20%% workspace band (targeted edge coverage)")
     ap.add_argument("--gripper-force", type=float, default=None)
     ap.add_argument("--settle-s", type=float, default=0.5)
     # dataset / run control
@@ -530,6 +566,14 @@ def main() -> int:
         ap.error("--color-hue-deg must be in [0, 180]")
     if not (0.0 <= args.color_sat_jitter <= 0.95 and 0.0 <= args.color_val_jitter <= 0.95):
         ap.error("--color-sat-jitter/--color-val-jitter must be in [0, 0.95]")
+    if args.grasp_duration_scale < 0.5 or args.grasp_duration_scale > 4.0:
+        ap.error("--grasp-duration-scale must be in [0.5, 4.0]")
+    if not 0.0 <= args.recovery_fraction <= 1.0:
+        ap.error("--recovery-fraction must be in [0, 1]")
+    if not 0.005 <= args.recovery_offset <= 0.08:
+        ap.error("--recovery-offset must be in [0.005, 0.08] m")
+    if not 0.0 <= args.edge_bias <= 1.0:
+        ap.error("--edge-bias must be in [0, 1]")
     workers = args.workers if args.workers is not None else max(
         1, min(8, (os.cpu_count() or 4) // 4))
     if workers < 1:
@@ -561,7 +605,9 @@ def main() -> int:
         closed_rad=args.closed_rad, duration_scale=args.duration_scale,
         grasp_z_offset=args.grasp_z_offset, place_extra=args.place_extra,
         carry_margin=args.carry_margin, transit_extra=args.transit_extra,
-        clearance=args.clearance, roll_pref=args.roll_pref)
+        clearance=args.clearance, roll_pref=args.roll_pref,
+        grasp_duration_scale=args.grasp_duration_scale,
+        recovery_enabled=False, recovery_offset_m=args.recovery_offset)
 
     # Shared worker state (inherited by fork; each process adds its renderer).
     # The pool is forked before the LeRobot image-writer threads exist.
@@ -642,7 +688,8 @@ def main() -> int:
                 "planner": {k: getattr(pargs, k) for k in
                             ("clearance", "carry_margin", "transit_extra",
                              "grasp_z_offset", "place_extra", "duration_scale",
-                             "roll_pref", "open_rad", "closed_rad")},
+                             "roll_pref", "open_rad", "closed_rad",
+                             "grasp_duration_scale", "recovery_offset_m")},
                 "sampling": {"rect_xy": [[args.x_min, args.y_min],
                                          [args.x_max, args.y_max]],
                              "min_cube_sep_m": args.min_cube_sep,
@@ -705,6 +752,7 @@ def main() -> int:
             "settled_cube_m": payload["settled_cube_m"],
             "target_m": payload["target_m"], "frames": payload["n_frames"],
             "duration_s": round(len(payload["waypoints"]) / args.control_hz, 2),
+            "recovery": bool(payload.get("recovery", False)),
             "metrics": payload["metrics"], "stage_goals": payload["goals"]})
         save_prov()
 
