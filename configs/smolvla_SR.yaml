@@ -1,0 +1,88 @@
+# Runtime config for models/SR (sim + real) from the training server.
+# This profile preserves camera aspect ratios; SmolVLA performs its own pad/resize.
+
+robot:
+  type: "so101_follower"
+  port: "/dev/ttyACM0"
+  id: "so101"
+  calibration_dir: null
+  coordinate_profile: "outputs/smolvla_SR/pretrained_model/so101_real_coordinate_profile.json"
+  # Same physical home as before, expressed in the dataset coordinate system.
+  home_pose: [0.07518296018233868, -1.7752487807385489, 1.4177447582038096, 1.2167436390563202, 0.1488328223068157, -0.08899330474047]
+  joint_limits:
+    - [-2.9804270398176613, 3.299572960182339]
+    - [-1.9731487807385488, 0.5268512192614512]
+    - [-0.7255502417961903, 2.91444975820381]
+    - [-3.2926683609436798, 2.9873316390563205]
+    - [-3.1407671776931845, 3.1392328223068158]
+    - [-0.09819874472759305, 2.1450288301433607]
+  max_joint_velocity: [0.5, 0.5, 0.5, 0.5, 0.5, 20.0]
+  gripper_range: [0.0, 100.0]
+  gripper_policy_range: [-0.09819874472759305, 2.1450288301433607]
+  action_space: "joint_position"
+  action_units: "rad"
+
+cameras:
+  # Names match the checkpoint's saved rename map: front->camera1, wrist->camera2.
+  - name: "front"
+    type: "opencv"
+    index: 0
+    width: 800
+    height: 448
+    fps: 20
+    backend: 200  # OpenCV CAP_V4L2
+    calibration_file: null
+  - name: "wrist"
+    type: "opencv"
+    index: 2
+    width: 640
+    height: 480
+    fps: 20
+    backend: 200  # OpenCV CAP_V4L2
+    calibration_file: null
+
+camera_preprocess:
+  source_width: 1280
+  source_height: 720
+  target_width: 256
+  target_height: 256
+  aspect_strategy: crop_then_resize
+  crop_x0: 0
+  crop_y0: 0
+  crop_w: 960
+  crop_h: 720
+  undistort: "none"
+  calibration_path: null
+  resize_interpolation: INTER_AREA
+  target_color_order: "RGB"
+  target_value_range: "uint8_0_255"
+  imagenet_mean: [0.485, 0.456, 0.406]
+  imagenet_std: [0.229, 0.224, 0.225]
+  preserve_aspect: true
+
+policy:
+  path: "outputs/smolvla_SR/pretrained_model"
+  device: "cuda"
+  vlm_path: "/home/khoruzhaia-vi/.cache/huggingface/hub/models--HuggingFaceTB--SmolVLM2-500M-Video-Instruct/snapshots/4cde9d208e19519c36917aa170fffc7e381aa0ad"
+
+safety:
+  max_action_delta: [0.05, 0.05, 0.05, 0.05, 0.05, 2.0]
+  inference_timeout_s: 1.0
+  camera_stale_timeout_s: 0.5
+  estop_key: "space"
+  home_pose_tolerance: 0.087
+  max_loop_overruns: 5
+
+episode:
+  max_steps: 300
+  num_episodes: 1
+
+logging:
+  dir: "logs/smolvla_SR"
+  save_video: true
+  save_parquet: true
+
+control_hz: 20
+mode: "dry_run"
+action_scale: 0.2
+task_string: "Pick up the blue cube and place it on the red plate."
