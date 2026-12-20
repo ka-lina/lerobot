@@ -15,7 +15,7 @@ robot:
     - 1.57     # elbow_flex (approx 90 deg)
     - -1.57    # wrist_flex
     - 0.0      # wrist_roll
-    - 0.0      # gripper (open)
+    - 0.8      # gripper (open, learned radian coordinate)
   # Joint limits in RADIANS (min, max) for each of 6 joints
   # Get these from motor specs or by moving to extremes
   joint_limits:
@@ -24,7 +24,7 @@ robot:
     - [-0.5, 3.14]       # elbow_flex
     - [-3.14, 3.14]      # wrist_flex
     - [-3.14, 3.14]      # wrist_roll
-    - [0.0, 1.0]         # gripper (normalized 0=open, 1=close, matching training)
+    - [-0.02, 0.8]       # gripper learned radian coordinate: closed to open
   # Max joint velocities in RAD/S (per joint)
   # Set conservatively for safety; adjust based on motor specs
   max_joint_velocity:
@@ -33,10 +33,10 @@ robot:
     - 3.14     # elbow_flex
     - 3.14     # wrist_flex
     - 3.14     # wrist_roll
-    - 1.0      # gripper (normalized units/s, matching training)
-  # Gripper range in NORMALIZED UNITS (open, close) - matching training data
-  # For STS3215 in RANGE_0_100 mode: robot controller converts normalized [0,1] to raw [0,100]
-  gripper_range: [0.0, 1.0]
+    - 50.0     # gripper (raw percentage points/s)
+  # Driver range is raw percentage points; policy range is from dataset provenance.
+  gripper_range: [0.0, 100.0]
+  gripper_policy_range: [0.8, -0.02]  # learned units (open, close), radians
   action_space: "joint_position"   # Must match training (joint_position for SO-101)
   action_units: "rad"              # Must match training (rad for SO-101)
 
@@ -101,7 +101,7 @@ safety:
   #     - [-0.5, 3.14]
   #     - [-3.14, 3.14]
   #     - [-3.14, 3.14]
-  #     - [0.0, 1.0]       # gripper (normalized)
+  #     - [-0.02, 0.8]     # gripper in learned radians
   # Max action delta per joint - how much action can change per step
   # Set based on max_joint_velocity / control_hz with safety margin
   max_action_delta:
@@ -110,7 +110,7 @@ safety:
     - 0.314    # elbow_flex
     - 0.314    # wrist_flex
     - 0.314    # wrist_roll
-    - 0.1      # gripper (normalized units/step, matching training)
+    - 5.0      # gripper (raw percentage points/step)
   inference_timeout_s: 1.0         # Max time for policy inference
   camera_stale_timeout_s: 0.5      # Max age of camera frame
   estop_key: "space"               # Keyboard key for software E-stop

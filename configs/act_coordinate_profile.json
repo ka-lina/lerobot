@@ -1,0 +1,82 @@
+{
+  "schema": "so101_embodiment_v1",
+  "joint_names": [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper"
+  ],
+  "mapping_kind": "nominal_encoder_zero_2048",
+  "scale_rad_per_unit": [
+    0.017453292519943295,
+    0.017453292519943295,
+    0.017453292519943295,
+    0.017453292519943295,
+    0.017453292519943295,
+    0.022432275748709537
+  ],
+  "offset_rad": [
+    0.15957296018233869,
+    0.026851219261451224,
+    -0.22555024179619027,
+    -0.1526683609436798,
+    -0.0007671776931843207,
+    -0.09819874472759305
+  ],
+  "follower_calibration": {
+    "shoulder_pan": {
+      "id": 1,
+      "drive_mode": 0,
+      "homing_offset": -1165,
+      "range_min": 791,
+      "range_max": 3513
+    },
+    "shoulder_lift": {
+      "id": 2,
+      "drive_mode": 0,
+      "homing_offset": -1804,
+      "range_min": 882,
+      "range_max": 3249
+    },
+    "elbow_flex": {
+      "id": 3,
+      "drive_mode": 0,
+      "homing_offset": 1976,
+      "range_min": 800,
+      "range_max": 3002
+    },
+    "wrist_flex": {
+      "id": 4,
+      "drive_mode": 0,
+      "homing_offset": -1916,
+      "range_min": 814,
+      "range_max": 3083
+    },
+    "wrist_roll": {
+      "id": 5,
+      "drive_mode": 0,
+      "homing_offset": -1848,
+      "range_min": 0,
+      "range_max": 4095
+    },
+    "gripper": {
+      "id": 6,
+      "drive_mode": 0,
+      "homing_offset": 1134,
+      "range_min": 1984,
+      "range_max": 3446
+    }
+  },
+  "status": "NOMINAL_ENCODER_MAPPING",
+  "hardware_deployment_qualified": false,
+  "evidence": {
+    "driver_zero": "encoder tick 2048 after hardware homing offset; no second homing offset application",
+    "ACT_coordinates": "sim/run_with_robot.py: absolute URDF radians; stack_dataset_provenance.json: adapter=null",
+    "gripper_open_rad": 0.8,
+    "gripper_closed_rad": -0.02,
+    "mechanical_zero_correspondence": "Nominal encoder-to-URDF zero; physical geometry fit not performed"
+  },
+  "profile_id": "788d9b31238eb70622b23899b11fded6412238f298cf54844d8bb1d3c236084d"
+}
