@@ -7,8 +7,8 @@ robot:
   id: "so101"                     # Robot ID for calibration files (must match calibration filename, e.g., so101.json)
   calibration_dir: null           # Optional: custom calibration directory (default: ~/.cache/huggingface/lerobot/calibration/robots/so_follower/)
   coordinate_profile: "configs/act_coordinate_profile.json"
-  # User-confirmed home; gripper at its measured driver-zero position.
-  home_pose: [0.07518296018233868, -1.7752487807385489, 1.4177447582038096, 1.2167436390563202, 0.1488328223068157, -0.09819874472759305]
+  # Reference home pose supplied in ACT policy radians.
+  home_pose: [0.0, -0.7, 0.8, 0.5, 0.0, 0.8]
   # Joint limits in RADIANS (min, max) for each of 6 joints
   # Get these from motor specs or by moving to extremes
   joint_limits:

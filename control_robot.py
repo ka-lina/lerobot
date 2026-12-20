@@ -19,7 +19,7 @@ Modes:
 - scaled multiplies the target increment by action_scale, with final bounds.
 - full executes bounded targets without the additional scale.
 
-Physical modes require --i-understand-risk and interactive CONFIRM. Space is
+Physical modes require --i-understand-risk and interactive Enter confirmation. Space is
 a software stop: the emergency action holds the pose and opens the gripper;
 it does not cut motor power. DISPLAY must address the operator's X session.
 This controller's cleanup differs from auto-real collection, which explicitly
@@ -766,8 +766,8 @@ class RobotController:
         with self._send_lock:
             return self.robot.send_action(motor_action)
 
-    def move_to_home(self, *, max_displacement_rad: float = 0.35, speed_scale: float = 0.2):
-        """Gently align to home only when already nearby; returns measured final error."""
+    def move_to_home(self, *, max_displacement_rad: float | None = 0.35, speed_scale: float = 0.2):
+        """Gently align to home, optionally allowing a long joint-space path."""
         if not self.robot:
             raise RuntimeError("Robot not connected")
         if not 0 < speed_scale <= 1:
@@ -782,19 +782,21 @@ class RobotController:
         start = np.asarray([obs[f"{name}.pos"] for name in self.joint_names], dtype=float)
         if not np.isfinite(start).all():
             raise ValueError("Robot returned a non-finite joint position")
+        if np.any(start < limits[:, 0]) or np.any(start > limits[:, 1]):
+            raise RuntimeError("Measured pose is outside configured joint limits; refusing auto-home")
         displacement = np.abs(target - start)
-        # A home move is only a local alignment. Large repositioning must be
-        # done under direct supervision because a joint-linear path can collide.
-        arm_far = np.flatnonzero(displacement[:5] > max_displacement_rad)
-        if len(arm_far):
-            details = [
-                f"{self.joint_names[i]} current={start[i]:.3f} rad, target={target[i]:.3f} rad, "
-                f"delta={target[i] - start[i]:+.3f} rad ({np.degrees(target[i] - start[i]):+.1f} deg)"
-                for i in arm_far
-            ]
-            raise RuntimeError("Robot is too far from home for automatic alignment (" + "; ".join(details) + "); reposition it manually under supervision")
-        if displacement[5] > 0.1:
-            raise RuntimeError("Gripper is too far from home for automatic alignment; reposition it manually under supervision")
+        if max_displacement_rad is not None:
+            # A local alignment avoids long joint-linear paths near obstacles.
+            arm_far = np.flatnonzero(displacement[:5] > max_displacement_rad)
+            if len(arm_far):
+                details = [
+                    f"{self.joint_names[i]} current={start[i]:.3f} rad, target={target[i]:.3f} rad, "
+                    f"delta={target[i] - start[i]:+.3f} rad ({np.degrees(target[i] - start[i]):+.1f} deg)"
+                    for i in arm_far
+                ]
+                raise RuntimeError("Robot is too far from home for automatic alignment (" + "; ".join(details) + "); reposition it manually under supervision")
+            if displacement[5] > 0.1:
+                raise RuntimeError("Gripper is too far from home for automatic alignment; reposition it manually under supervision")
         dt = 1.0 / self.config.control_hz
         velocity = np.asarray(self.config.robot.max_joint_velocity, dtype=float).copy()
         delta_limits = np.asarray(self.config.safety.max_action_delta, dtype=float).copy()
@@ -809,11 +811,13 @@ class RobotController:
         max_step = np.minimum(velocity * speed_scale * dt, delta_limits)
         max_step = np.maximum(max_step, 1e-6)
         steps = max(1, int(np.max(np.ceil(displacement / max_step))))
-        self.logger.info("Auto-home local alignment: %d steps at %.1f Hz", steps, self.config.control_hz)
+        self.logger.info("Auto-home: %d steps at %.1f Hz, speed scale %.3f", steps, self.config.control_hz, speed_scale)
         for step in range(1, steps + 1):
             pose = start + (target - start) * (step / steps)
             self._send_action_dict({f"{name}.pos": float(pose[i]) for i, name in enumerate(self.joint_names)})
             time.sleep(dt)
+            if step == steps or step % max(1, steps // 10) == 0:
+                self.logger.info("Auto-home progress: %d%%", int(100 * step / steps))
         final = self.get_observation()
         error = np.asarray([final[f"{name}.pos"] for name in self.joint_names]) - target
         self.logger.info("Auto-home finished; absolute joint errors (rad/policy units): %s", np.round(np.abs(error), 3).tolist())
@@ -1604,9 +1608,9 @@ Max Action Delta: {config.safety.max_action_delta}
 
 
 def confirm_prompt():
-    """Prompt user to type CONFIRM."""
-    response = input("Type CONFIRM to proceed: ")
-    return response.strip() == "CONFIRM"
+    """Pause for explicit Enter confirmation."""
+    input("Press ENTER to proceed: ")
+    return True
 
 
 def main():
@@ -1622,6 +1626,11 @@ def main():
     parser.add_argument("--replay-obs", type=str, help="Path to dataset for offline replay (dry_run only)")
     parser.add_argument("--check-only", action="store_true", help="Run startup checks only")
     parser.add_argument("--auto-home", action="store_true", help="Gently align to the configured home pose when already nearby")
+    parser.add_argument(
+        "--auto-home-anywhere",
+        action="store_true",
+        help="Allow a slow joint-space move from any configured pose; requires clear-path confirmation",
+    )
 
     args = parser.parse_args()
 
@@ -1694,13 +1703,17 @@ def main():
             logger.info("User declined confirmation, exiting")
             sys.exit(0)
 
-    if args.auto_home:
+    if args.auto_home_anywhere:
+        args.auto_home = True
+        print("\nAUTO-HOME FROM ANY CONFIGURED POSE: slow joint-space interpolation will move all joints toward home.")
+        print("The path is not collision-aware. Check that the entire arm path is clear and support the arm.")
+        print(f"Target in policy radians: {config.robot.home_pose}")
+        input("Press ENTER after confirming the path is clear: ")
+    elif args.auto_home:
         print("\nAUTO-HOME WILL MOVE THE FOLLOWER ARM at low speed, but only within 0.35 rad of the configured pose (0.10 rad for gripper).")
         print(f"Target in policy radians: {config.robot.home_pose}")
         print("Large repositioning is refused; place the arm near home manually first.")
-        if input("Type HOME to continue: ").strip() != "HOME":
-            logger.info("Auto-home declined, exiting")
-            sys.exit(0)
+        input("Press ENTER to continue with auto-home: ")
 
     # Initialize components
     cameras = CameraManager(config)
@@ -1727,7 +1740,10 @@ def main():
         robot.connect()
 
         if args.auto_home:
-            robot.move_to_home()
+            robot.move_to_home(
+                max_displacement_rad=None if args.auto_home_anywhere else 0.35,
+                speed_scale=0.7 if args.auto_home_anywhere else 0.2,
+            )
 
         # Run startup checks
         if not run_startup_checks(config, robot, cameras, policy_runner):

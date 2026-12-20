@@ -14,7 +14,7 @@ This directory contains `control_robot.py` - a comprehensive script for deployin
 
 4. **NEVER RUN UNVERIFIED**: Always verify joint limits, home pose, camera feeds, and policy loading in dry-run mode before attempting scaled or full execution.
 
-5. **CONFIRMATION REQUIRED**: Both `scaled` and `full` modes require `--i-understand-risk` flag AND interactive `CONFIRM` prompt.
+5. **CONFIRMATION REQUIRED**: Both `scaled` and `full` modes require `--i-understand-risk` flag AND an interactive Enter prompt.
 
 ## Quick Start
 
@@ -121,12 +121,12 @@ camera_preprocess:
 ### `scaled` (Reduced Speed)
 - Actions executed with `action_scale` multiplier (e.g., 0.3 = 30% speed)
 - If robot supports velocity scaling, applies to motor speed too
-- Requires: `--i-understand-risk` + `CONFIRM` prompt
+- Requires: `--i-understand-risk` + Enter prompt
 - Use for: first physical tests, slow approach verification
 
 ### `full` (Full Speed)
 - Actions executed at 1.0 scale
-- Requires: `--i-understand-risk` + `CONFIRM` prompt
+- Requires: `--i-understand-risk` + Enter prompt
 - **Only use after successful scaled runs**
 
 ## CLI Reference
@@ -142,7 +142,8 @@ python control_robot.py \
   --log-dir logs/run_$(date +%Y%m%d_%H%M%S) \
   --replay-obs /path/to/dataset \
   --check-only \
-  --auto-home
+  --auto-home \
+  --auto-home-anywhere
 ```
 
 | Argument | Description |
@@ -157,6 +158,7 @@ python control_robot.py \
 | `--replay-obs` | Offline mode: read observations from dataset instead of cameras |
 | `--check-only` | Run startup checks only, exit |
 | `--auto-home` | Auto-move to home pose at startup (USE WITH CAUTION) |
+| `--auto-home-anywhere` | Slow joint-space move from any configured pose; requires clear-path confirmation and does not check collisions |
 
 ## Startup Sequence
 
