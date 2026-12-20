@@ -1,0 +1,31 @@
+diff --git a/src/lerobot/cameras/opencv/camera_opencv.py b/src/lerobot/cameras/opencv/camera_opencv.py
+index f67ae069d..66ffd181d 100644
+--- a/src/lerobot/cameras/opencv/camera_opencv.py
++++ b/src/lerobot/cameras/opencv/camera_opencv.py
+@@ -256,6 +256,10 @@ class OpenCVCamera(Camera):
+         if self.fps is None:
+             raise ValueError(f"{self} FPS is not set")
+ 
++        # Backends such as FFmpeg can expose a fixed profile without supporting set().
++        if math.isclose(self.fps, self.videocapture.get(cv2.CAP_PROP_FPS), rel_tol=1e-3):
++            return
++
+         success = self.videocapture.set(cv2.CAP_PROP_FPS, float(self.fps))
+         actual_fps = self.videocapture.get(cv2.CAP_PROP_FPS)
+         # Use math.isclose for robust float comparison
+@@ -295,8 +299,13 @@ class OpenCVCamera(Camera):
+         if self.capture_width is None or self.capture_height is None:
+             raise ValueError(f"{self} capture_width or capture_height is not set")
+ 
+-        width_success = self.videocapture.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.capture_width))
+-        height_success = self.videocapture.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.capture_height))
++        # Accept a matching fixed profile instead of asking the backend to set it again.
++        width_success = int(round(self.videocapture.get(cv2.CAP_PROP_FRAME_WIDTH))) == self.capture_width
++        if not width_success:
++            width_success = self.videocapture.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.capture_width))
++        height_success = int(round(self.videocapture.get(cv2.CAP_PROP_FRAME_HEIGHT))) == self.capture_height
++        if not height_success:
++            height_success = self.videocapture.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.capture_height))
+ 
+         actual_width = int(round(self.videocapture.get(cv2.CAP_PROP_FRAME_WIDTH)))
+         if not width_success or self.capture_width != actual_width:
