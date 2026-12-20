@@ -17,7 +17,9 @@ import numpy as np
 import yaml
 
 from joint_coordinates import JointCoordinates
-from planner_core import JOINTS, POSES, digest, make_plan, validate_poses, vector, verify_layout
+from planner_core import JOINTS, POSES, digest, make_plan, validate_poses, vector, verify_layout, roi_detection
+
+VIDEO_ENCODER = {"vcodec": "h264", "pix_fmt": "yuv420p", "g": 20, "crf": 18, "preset": "fast"}
 
 
 def read(path):
@@ -58,12 +60,16 @@ def configuration(path):
     speed = float(spec["planner"]["speed_scale"])
     if not np.isfinite(speed) or not 0 < speed <= 1:
         raise ValueError("planner.speed_scale must be in (0,1]")
+    gripper_speed = float(spec["planner"].get("gripper_speed_scale", speed))
+    if not np.isfinite(gripper_speed) or not 0 < gripper_speed <= 1:
+        raise ValueError("planner.gripper_speed_scale must be in (0,1]")
     velocity = vector(app.robot.max_joint_velocity, "max_joint_velocity").copy()
     acceleration = vector(spec["planner"]["max_joint_acceleration"], "max_joint_acceleration").copy()
     velocity[-1] *= abs(mapping.scale[-1])
     acceleration[-1] *= abs(mapping.scale[-1])
-    velocity *= speed
-    acceleration *= speed
+    scales = np.asarray([speed]*5 + [gripper_speed])
+    velocity *= scales
+    acceleration *= scales
     if np.any(velocity <= 0) or np.any(acceleration <= 0):
         raise ValueError("Positive motion limits required")
     for key in ("max_tracking_error_rad", "max_frame_age_s", "max_camera_skew_s", "max_cycle_s", "home_tolerance_rad"):
@@ -76,16 +82,22 @@ def configuration(path):
         raise ValueError("Vision fractions must satisfy 0 <= empty < present <= 1")
     if not np.isfinite(vision["max_centroid_shift_px"]) or vision["max_centroid_shift_px"] <= 0:
         raise ValueError("Positive finite centroid tolerance required")
+    target_tolerance = vision.get("target_max_centroid_shift_px", vision["max_centroid_shift_px"])
+    if not np.isfinite(target_tolerance) or target_tolerance <= 0:
+        raise ValueError("Positive finite target centroid tolerance required")
     return spec, app, mapping, limits, velocity, acceleration
 
 
 class Hardware:
-    """Opening/closing this context never configures motors or toggles torque."""
-    def __init__(self, app, mapping):
+    """Read-only connections by default; collection explicitly releases on exit."""
+    def __init__(self, app, mapping, *, release_on_exit=False):
         self.app, self.mapping = app, mapping
+        self.release_on_exit = release_on_exit
         self.robot = None
         self.cameras = None
         self.armed = False
+        self._hold_on_exit = False
+        self._released = False
 
     def __enter__(self):
         from control_robot import RobotController, CameraManager
@@ -133,6 +145,7 @@ class Hardware:
         return q, frames, times
 
     def arm(self):
+        self._released = False
         # Reject other operating modes instead of reconfiguring the arm.
         for name in JOINTS:
             mode = self.robot.bus.read("Operating_Mode", name, normalize=False)
@@ -140,7 +153,24 @@ class Hardware:
             if mode != expected:
                 raise ValueError(f"{name} is not in position mode")
         self.controller.send_action(self.state())
-        self.robot.bus.enable_torque()
+        # A failed acknowledgement can leave some motors enabled. Keep the
+        # current-pose hold available during cleanup even if arming fails.
+        self._hold_on_exit = True
+        bus = self.robot.bus
+        for name in JOINTS:
+            if bus.read("Torque_Enable", name, normalize=False, num_retry=2) == 1:
+                continue
+            try:
+                bus.enable_torque(motors=name, num_retry=2)
+            except ConnectionError:
+                # The write may have succeeded while its response was lost.
+                # Only a successful readback permits arming to continue.
+                if bus.read("Torque_Enable", name, normalize=False, num_retry=2) != 1:
+                    raise
+                logging.warning("Torque enable acknowledgement lost for %s; readback confirms enabled", name)
+        for name in JOINTS:
+            if bus.read("Torque_Enable", name, normalize=False, num_retry=2) != 1:
+                raise ConnectionError(f"Torque enable verification failed for {name}; collection aborted")
         self.armed = True
 
     def command(self, target):
@@ -155,17 +185,50 @@ class Hardware:
         return sent, returned
 
     def hold(self):
-        if self.armed:
+        if self.armed or self._hold_on_exit:
             self.controller.send_action(self.state())
+
+    def release(self):
+        """Disable all motors and confirm the result without sending position goals."""
+        if self._released:
+            return
+        self.armed = False
+        self._hold_on_exit = False
+        bus = self.robot.bus
+        acknowledgement_error = None
+        try:
+            bus.disable_torque(num_retry=2)
+        except ConnectionError as error:
+            acknowledgement_error = error
+        failures = {}
+        for name in JOINTS:
+            try:
+                value = bus.read("Torque_Enable", name, normalize=False, num_retry=2)
+                if value != 0:
+                    failures[name] = f"Torque_Enable={value}"
+            except Exception as error:
+                failures[name] = str(error)
+        if failures:
+            raise ConnectionError(f"Could not confirm all motors released: {failures}") from acknowledgement_error
+        if acknowledgement_error:
+            logging.warning("Torque release acknowledgement lost; readback confirms all motors disabled")
+        self._released = True
+        print("Все моторы освобождены: Torque_Enable=0. Поддерживайте руку.", flush=True)
 
     def __exit__(self, *exc):
         try:
             if self.robot and self.robot.bus.is_connected:
                 try:
                     try:
-                        self.hold()
+                        if self.release_on_exit:
+                            self.release()
+                        else:
+                            self.hold()
                     except Exception:
-                        logging.exception("Could not hold arm during cleanup")
+                        logging.exception("Could not %s arm during cleanup",
+                                          "release" if self.release_on_exit else "hold")
+                        if not exc or exc[0] is None:
+                            raise
                 finally:
                     self.robot.bus.disconnect(disable_torque=False)
         finally:
@@ -212,7 +275,8 @@ def poses_for(spec, mapping, limits):
 def plan_for(spec, app, poses, start, limits, velocity, acceleration, reverse=False):
     return make_plan(poses, start, limits, velocity, acceleration, app.control_hz,
                      reverse=reverse, min_segment_s=spec["planner"]["min_segment_s"],
-                     grip_hold_s=spec["planner"]["grip_hold_s"], settle_s=spec["planner"]["settle_s"])
+                     grip_hold_s=spec["planner"]["grip_hold_s"], settle_s=spec["planner"]["settle_s"],
+                     place_wrist_offset_deg=float(spec["planner"].get("place_wrist_offset_deg", 0.0)))
 
 
 def features_for(app):
@@ -227,17 +291,40 @@ def features_for(app):
 
 def open_dataset(spec, app, contract, resume):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.configs.video import RGBEncoderConfig
+    encoder = RGBEncoderConfig(**VIDEO_ENCODER)
     root = Path(spec["dataset"]["root"])
     if root.exists():
         if not resume:
             raise ValueError("Dataset exists; use --resume or choose a new dataset.root")
-        if read(root / "collection_contract.json") != contract:
-            raise ValueError("Dataset contract differs: poses, coordinate mapping, camera shapes or FPS changed")
-        dataset = LeRobotDataset.resume(spec["dataset"]["repo_id"], root=root, image_writer_threads=4)
+        previous = read(root / "collection_contract.json")
+        if previous != contract:
+            changed = sorted(k for k in set(previous) | set(contract) if previous.get(k) != contract.get(k))
+            info = read(root / "meta" / "info.json")
+            if info.get("total_episodes") == 0 and info.get("total_frames") == 0:
+                # Preserve everything, including any interrupted attempt's files.
+                # There are no accepted examples to mix with the new contract.
+                archive = Path("outputs/auto-real_collection/dataset_backups") / (
+                    root.name + "_" + datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:8])
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                root.rename(archive)
+                logging.warning("Empty dataset contract changed (%s); archived at %s; creating a fresh dataset",
+                                ", ".join(changed), archive)
+                return open_dataset(spec, app, contract, resume=False)
+            raise ValueError(
+                f"Dataset contract differs ({', '.join(changed)}). The dataset contains recorded frames; "
+                "choose a new dataset.root to preserve its collection settings. "
+                "collection_sha256 covers the entire collection config, including vision regions and centers."
+            )
+        dataset = LeRobotDataset.resume(spec["dataset"]["repo_id"], root=root, image_writer_threads=4,
+                                       rgb_encoder=encoder, encoder_threads=2)
     else:
         dataset = LeRobotDataset.create(spec["dataset"]["repo_id"], fps=app.control_hz,
-                    features=features_for(app), root=root, robot_type="so101_follower", image_writer_threads=4)
+                    features=features_for(app), root=root, robot_type="so101_follower", image_writer_threads=4,
+                    rgb_encoder=encoder, encoder_threads=2)
         write(root / "collection_contract.json", contract)
+        (root / "collection_config.yaml").write_text(yaml.safe_dump(spec, sort_keys=False, allow_unicode=True))
+        write(root / "taught_poses.json", read(spec["poses_path"]))
         shutil.copy2(spec["coordinate_profile"], root / "so101_real_coordinate_profile.json")
     return dataset
 
@@ -272,24 +359,40 @@ def execute_plan(hardware, plan, spec, stop, audit, dataset=None):
         stop.check()
         started = time.perf_counter()
         q, frames, stamps = hardware.snapshot(spec["execution"])
+        after_snapshot = time.perf_counter()
+        timings = {"snapshot": after_snapshot-started}
+        if timings["snapshot"] > spec["execution"]["max_cycle_s"]:
+            raise TimeoutError(
+                f"Snapshot took {timings['snapshot']:.3f}s; refusing command at index {index} ({stage})")
         if np.max(np.abs(q[:5]-previous[:5])) > spec["execution"]["max_tracking_error_rad"]:
             raise ValueError("Arm tracking error exceeded threshold; stopped before next command")
         # Account for one encoder tick in each adjacent rounded goal. Reject stale
         # starts and large jumps before writing any new trajectory target.
         if np.any(np.abs(target-previous) > plan.velocity/plan.fps + 4*np.pi/4095 + 1e-8):
             raise ValueError("Next target exceeds per-cycle velocity bound")
+        stop.check()
+        if time.perf_counter()-started > spec["execution"]["max_cycle_s"]:
+            raise TimeoutError(f"Pre-command checks exceeded cycle budget at index {index} ({stage})")
         sent, native = hardware.command(target)
+        after_command = time.perf_counter()
+        timings["command"] = after_command-after_snapshot
         if dataset is not None:
             dataset.add_frame(frame_for(q, sent, frames, spec["task"]))
+        after_record = time.perf_counter()
+        timings["add_frame"] = after_record-after_command
         audit.write(json.dumps({"index": index, "stage": stage, "monotonic_s": started,
                     "camera_receive_s": stamps, "state": q.tolist(), "planned_target": target.tolist(),
-                    "sent_target": sent.tolist(), "returned_driver_target": native}, allow_nan=False)+"\n")
+                    "sent_target": sent.tolist(), "returned_driver_target": native,
+                    "timings_s": timings}, allow_nan=False)+"\n")
         if index % 20 == 0:
             audit.flush()
         previous = sent
         elapsed = time.perf_counter()-started
+        timings["audit"] = time.perf_counter()-after_record
         if elapsed > spec["execution"]["max_cycle_s"]:
-            raise TimeoutError(f"Control cycle took {elapsed:.3f}s; refusing next command")
+            raise TimeoutError(
+                f"Control cycle took {elapsed:.3f}s at index {index} ({stage}); "
+                f"timings_s={timings}; refusing next command")
         deadline += dt
         if deadline < time.perf_counter():
             deadline = time.perf_counter()  # Never accelerate to catch up with missed deadlines.
@@ -304,7 +407,15 @@ def stable_layout(hardware, spec, stop=None, reverse=False):
         if stop:
             stop.check()
         _, frames, _ = hardware.snapshot(spec["execution"])
-        results.append(verify_layout(frames["front"], spec["vision"], reverse=reverse))
+        try:
+            results.append(verify_layout(frames["front"], spec["vision"], reverse=reverse))
+        except ValueError as error:
+            output = Path(spec["audit_dir"]) / "vision_failure"
+            output.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(output / "front.png"), cv2.cvtColor(frames["front"], cv2.COLOR_RGB2BGR))
+            write(output / "result.json", {"error": str(error), "reverse": reverse,
+                                          "vision": spec["vision"]})
+            raise
         time.sleep(1/hardware.app.control_hz)
     return results[-1]
 
@@ -321,16 +432,18 @@ def collect(args, spec, app, mapping, limits, velocity, acceleration):
     contract = {"schema": "so101_planner_collection_v1", "fps": app.control_hz,
                 "coordinate_profile_id": read(spec["coordinate_profile"])["profile_id"],
                 "teaching_sha256": digest(document), "collection_sha256": digest(spec),
+                "video_encoder": VIDEO_ENCODER,
                 "joint_names": JOINTS, "units": ["rad"]*6,
                 "action": "absolute sent joint target after driver quantization",
                 "timing": "state and RGB images before the paired action",
                 "cameras": {c.name: [c.height, c.width, 3] for c in app.cameras}}
     print(f"Will collect {count} forward episodes and return the cube along the reverse route.")
-    print("Space / Ctrl+C / STOP file stops execution and holds the arm; motor power remains on.")
+    print("After each transfer/reset cycle and on exit, torque is disabled: support the arm.")
+    print("Space / Ctrl+C / STOP file stops execution and releases motors during cleanup.")
     if input("Type COLLECT to start real robot motions: ").strip() != "COLLECT":
         raise RuntimeError("Collection cancelled")
     dataset = None
-    with Stop(spec["execution"]["stop_file"]) as stop, Hardware(app, mapping) as hardware:
+    with Stop(spec["execution"]["stop_file"]) as stop, Hardware(app, mapping, release_on_exit=True) as hardware:
         try:
             for attempt in range(count):
                 stop.check()
@@ -367,7 +480,7 @@ def collect(args, spec, app, mapping, limits, velocity, acceleration):
                     write(folder / "result.json", {"accepted": True, "verification": result})
                 except BaseException as error:
                     try:
-                        hardware.hold()
+                        hardware.release()
                     finally:
                         reject_pending(dataset, folder)
                         write(folder / "result.json", {"accepted": False, "error": repr(error)})
@@ -385,9 +498,13 @@ def collect(args, spec, app, mapping, limits, velocity, acceleration):
                 except BaseException as error:
                     write(folder / "reset_result.json", {"success": False, "error": repr(error)})
                     raise
+                hardware.release()
+                if attempt + 1 < count:
+                    input("Моторы освобождены. Верните руку в home, кубик на исходную точку; Enter — следующий эпизод: ")
+                    stop.check()
         finally:
             try:
-                hardware.hold()
+                hardware.release()
             finally:
                 if dataset is not None:
                     dataset.finalize()
@@ -460,6 +577,7 @@ def teach(args, spec, app, mapping, limits):
     path, doc = teaching_document(spec)
     if args.pose in doc["poses"] and not args.overwrite:
         raise ValueError("Pose exists; use --overwrite to replace this pose")
+    print(f"{args.pose}: {TEACH_HINTS[args.pose]}", flush=True)
     with Hardware(app, mapping) as hardware:
         if args.release:
             release_for_teaching(hardware)
@@ -469,9 +587,10 @@ def teach(args, spec, app, mapping, limits):
 
 def teach_sequence(args, spec, app, mapping, limits):
     path, doc = teaching_document(spec)
-    pending = [name for name in POSES if args.overwrite or name not in doc["poses"]]
+    names = list(POSES)
+    pending = [name for name in names if args.overwrite or name not in doc["poses"]]
     if not pending:
-        print("Все 8 поз уже сохранены. Для повторной записи добавьте --overwrite.")
+        print(f"Все {len(names)} поз уже сохранены. Для повторной записи добавьте --overwrite.")
         return
     print(f"Последовательная запись: {len(pending)} поз. Enter — сохранить, q — выйти.")
     print(f"Каждая поза сохраняется сразу в {path}; повторный запуск продолжит незаписанные.")
@@ -493,27 +612,35 @@ def teach_sequence(args, spec, app, mapping, limits):
                     break
                 except (ValueError, TimeoutError) as error:
                     print(f"Поза не сохранена: {error}. Исправьте положение и повторите Enter.")
-    print("Все 8 поз сохранены. Верните кубик на исходную точку, цель оставьте пустой, руку — в home.")
+    print(f"Все {len(names)} поз сохранены. Верните кубик на исходную точку, цель оставьте пустой, руку — в home.")
 
 
 def regions(args, spec, app, mapping):
     with Hardware(app, mapping) as hardware:
-        _, frames, _ = hardware.snapshot(spec["execution"])
-        image = frames["front"]
-        bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        selected = {}
         for key in ("source", "target"):
-            roi = cv2.selectROI(f"{key}: select a small area around the taught cube center; Enter", bgr, False)
+            location = "исходную точку захвата" if key == "source" else "записанную точку отпускания на платформе"
+            input(f"Поставьте кубик вручную на {location}, уберите руку из кадра и нажмите Enter: ")
+            _, frames, _ = hardware.snapshot(spec["execution"])
+            image = frames["front"]
+            bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+            roi = cv2.selectROI(f"{key}: select the entire blue cube; Enter", bgr, False)
             cv2.destroyAllWindows()
             if not roi[2] or not roi[3]:
                 raise RuntimeError("ROI selection cancelled")
-            spec["vision"][key + "_roi"] = [int(x) for x in roi]
-            spec["vision"][key + "_center"] = [roi[0]+roi[2]/2, roi[1]+roi[3]/2]
+            detection = roi_detection(image, roi, spec["vision"]["blue_hsv"], spec["vision"]["min_blue_fraction"])
+            if not detection["present"]:
+                raise ValueError(f"No blue cube detected in {key}; references were not changed")
+            selected[key + "_roi"] = [int(x) for x in roi]
+            selected[key + "_center"] = detection["center"]
         # Different ROIs must not overlap or verification becomes ambiguous.
-        a, b = spec["vision"]["source_roi"], spec["vision"]["target_roi"]
+        a, b = selected["source_roi"], selected["target_roi"]
         if max(a[0], b[0]) < min(a[0]+a[2], b[0]+b[2]) and max(a[1], b[1]) < min(a[1]+a[3], b[1]+b[3]):
             raise ValueError("Source and target ROIs must not overlap")
+        spec["vision"].update(selected)
         Path(args.config).write_text(yaml.safe_dump(spec, sort_keys=False, allow_unicode=True))
-        print("Saved front-camera source/target regions. No motor commands sent.")
+        print("Saved regions and measured blue-pixel centers. No motor commands sent.")
+        print("Верните кубик на исходную точку, платформу оставьте пустой, руку — в home.")
 
 
 def main():

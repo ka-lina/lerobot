@@ -1,0 +1,15 @@
+# Train auto-real from the faster collection profile.
+collection_config: configs/auto-real-fast.yaml
+base_checkpoint: outputs/smolvla_SR/pretrained_model
+init_checkpoint: outputs/auto-real_init
+output_dir: outputs/auto-real
+deployment_config: configs/smolvla_auto-real.yaml
+steps: 5000
+batch_size: 4
+num_workers: 4
+save_freq: 500
+seed: 42
+policy:
+  optimizer_lr: 1.0e-05
+  n_action_steps: 20
+  freeze_vision_encoder: true

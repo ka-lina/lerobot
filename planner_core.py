@@ -54,7 +54,7 @@ def validate_poses(document, profile_id, limits):
 
 
 def make_plan(poses, start, limits, velocity, acceleration, fps, *, reverse=False,
-              min_segment_s=0.5, grip_hold_s=1.0, settle_s=0.5):
+              min_segment_s=0.5, grip_hold_s=1.0, settle_s=0.5, place_wrist_offset_deg=0.0):
     """Minimum-jerk segments stop at every anchor; no extrapolation or IK."""
     current = vector(start).copy()
     velocity = vector(velocity, "velocity")
@@ -67,6 +67,10 @@ def make_plan(poses, start, limits, velocity, acceleration, fps, *, reverse=Fals
         raise ValueError("Invalid calibrated joint limits")
     if np.any(current < limits[:, 0]) or np.any(current > limits[:, 1]):
         raise ValueError("Starting position is outside calibrated joint limits")
+    if not np.isfinite(place_wrist_offset_deg) or abs(place_wrist_offset_deg) > 10:
+        raise ValueError("place_wrist_offset_deg must be finite and within [-10, 10] degrees")
+    wrist_offset = np.deg2rad(place_wrist_offset_deg)
+    wrist_index = JOINTS.index("wrist_flex")
     a, b = ("place", "pick") if reverse else ("pick", "place")
     opened, closed = poses["gripper_open"][-1], poses["gripper_closed"][-1]
     schedule = [("open", "home", opened, grip_hold_s),
@@ -77,19 +81,25 @@ def make_plan(poses, start, limits, velocity, acceleration, fps, *, reverse=Fals
                 ("transfer", "transfer", closed, settle_s),
                 ("approach_place", b + "_approach", closed, settle_s),
                 ("descend_place", b, closed, settle_s),
-                ("release", b, opened, grip_hold_s),
-                ("retreat", b + "_approach", opened, settle_s),
-                ("home", "home", opened, settle_s)]
+                ("release", b, opened, grip_hold_s)]
+    if not reverse and wrist_offset != 0:
+        schedule.append(("tilt_wrist_after_release", b, opened, settle_s))
+    schedule.extend([("retreat", b + "_approach", opened, settle_s),
+                     ("home", "home", opened, settle_s)])
     actions, stages = [current.copy()], ["start"]
     for stage, name, grip, hold in schedule:
         target = vector(poses[name], name).copy()
         target[-1] = grip
+        if not reverse and stage in ("tilt_wrist_after_release", "retreat"):
+            target[wrist_index] += wrist_offset
         if np.any(target < limits[:, 0]) or np.any(target > limits[:, 1]):
             raise ValueError(f"Planned target {stage} is outside calibrated joint limits")
         distance = np.abs(target - current)
         # Exact maxima of the first/second derivatives of 10*t^3-15*t^4+6*t^5.
         duration = max(min_segment_s, np.max(1.875 * distance / velocity),
                        np.max(np.sqrt((10 * np.sqrt(3) / 3) * distance / acceleration)))
+        if stage == "tilt_wrist_after_release":
+            duration = max(duration, 1.0)
         count = max(2, int(np.ceil(duration * fps)))
         t = np.arange(1, count + 1) / count
         blend = 10 * t**3 - 15 * t**4 + 6 * t**5
@@ -134,6 +144,16 @@ def verify_layout(rgb, vision, *, reverse=False, expected_centroid=None):
     expected = np.asarray(expected, dtype=float)
     if expected.shape != (2,) or not np.isfinite(expected).all():
         raise ValueError("Set expected source/target centers with the regions command")
-    if np.linalg.norm(center - expected) > vision["max_centroid_shift_px"]:
-        raise ValueError("Cube is displaced from the taught grasp location; reposition or re-teach")
+    shift = float(np.linalg.norm(center - expected))
+    tolerance_key = "target_max_centroid_shift_px" if reverse else "max_centroid_shift_px"
+    tolerance = float(vision.get(tolerance_key, vision["max_centroid_shift_px"]))
+    if not np.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("Positive finite centroid tolerance required")
+    if shift > tolerance:
+        raise ValueError(
+            f"Cube is displaced from the taught grasp location in {source}: "
+            f"detected={center.round(2).tolist()}, reference={expected.round(2).tolist()}, "
+            f"shift={shift:.2f}px > {tolerance:.2f}px. "
+            "Check saved vision_failure image; reposition the cube or register its reference with regions."
+        )
     return found

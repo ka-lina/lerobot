@@ -1,23 +1,24 @@
-# Real SO-101: fixed taught pick/place locations; no policy inference is used.
 hardware_config: configs/smolvla_SR.yaml
 coordinate_profile: configs/planner_coordinates.json
 poses_path: outputs/auto-real_collection/taught_poses.json
 audit_dir: outputs/auto-real_collection/audit
-task: "Pick up the blue cube and place it on the red plate."
-
+task: Pick up the blue cube and place it on the red plate.
 dataset:
   repo_id: local/auto-real
   root: datasets/auto-real
   episodes: 10
-
 planner:
   speed_scale: 0.3
-  # Arm rad/s^2; gripper driver percentage points/s^2 (converted internally).
-  max_joint_acceleration: [0.3, 0.3, 0.3, 0.3, 0.3, 40.0]
+  max_joint_acceleration:
+  - 0.3
+  - 0.3
+  - 0.3
+  - 0.3
+  - 0.3
+  - 40.0
   min_segment_s: 0.5
   grip_hold_s: 1.0
   settle_s: 0.5
-
 execution:
   home_tolerance_rad: 0.087
   max_tracking_error_rad: 0.15
@@ -25,15 +26,32 @@ execution:
   max_camera_skew_s: 0.075
   max_cycle_s: 0.2
   stop_file: outputs/auto-real_collection/STOP
-
 vision:
-  # Fill using the `regions` command, in the un-cropped front image.
-  source_roi: null
-  target_roi: null
-  source_center: null
-  target_center: null
-  blue_hsv: [[90, 90, 45], [140, 255, 255]]
+  source_roi:
+  - 186
+  - 269
+  - 73
+  - 73
+  target_roi:
+  - 384
+  - 260
+  - 68
+  - 78
+  source_center:
+  - 222.44345146379044
+  - 305.6884437596302
+  target_center:
+  - 417.30579964850614
+  - 298.02601054481545
+  blue_hsv:
+  - - 90
+    - 90
+    - 45
+  - - 140
+    - 255
+    - 255
   min_blue_fraction: 0.04
   max_empty_fraction: 0.01
   max_centroid_shift_px: 6.0
   verification_frames: 5
+  target_max_centroid_shift_px: 15.0
