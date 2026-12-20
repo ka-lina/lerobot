@@ -1,5 +1,8 @@
 # SO-101 in MuJoCo: expert trajectories, dataset generation, and SmolVLA fine-tuning
 
+Для реальной руки SO-101: [установка, камеры и различия веток](instructions/robot-runtime-setup.md).
+Ветки `act`, `smolvla` и `auto-real` содержат отдельные сценарии запуска.
+
 This repo is a personal workspace for training a LeRobot SO-101 follower in
 simulation instead of (only) on real hardware. A ManiSkill/SAPIEN tabletop
 scene (registered to a real camera photo) is converted to MuJoCo — ManiSkill

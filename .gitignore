@@ -1,10 +1,16 @@
 connections.txt
+/datasets/
+/logs/
+*.yuv
 *.zip
 *.png
 data/
 .venv/
 outputs/
 datasets/auto-real/
+datasets/auto-real-fast/
+datasets/auto-real-fast-retreat/
+datasets/auto-real-fast-wrist/
 so101-pick-place/
 SO-101/
 __pycache__/

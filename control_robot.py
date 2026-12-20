@@ -1,79 +1,36 @@
 #!/usr/bin/env python
 """
-Safe ACT Policy Deployment on Real Robot
+Run a LeRobot policy on the calibrated SO-101 follower with two cameras.
 
-This module runs a trained ACT policy (LeRobot checkpoint) on a real robot for a
-cube-stacking task. It implements comprehensive safety measures including:
-- Joint limit clamping
-- Action delta rate limiting
-- Velocity limiting
-- Workspace bounds checking
-- Inference timeout protection
-- Camera freshness validation
-- Software and physical E-stop
-- Structured logging for debugging
+Branch-specific configs define the policy architecture, camera names, image
+processing, coordinate profile, task and hardware home. See
+instructions/robot-runtime-setup.md and the branch's ACT/SmolVLA guide.
 
-SAFETY WARNINGS:
-- A PHYSICAL EMERGENCY STOP BUTTON MUST BE WIRED AND TESTED BEFORE RUNNING
-- This script cannot enforce physical E-stop; it only provides a software E-stop
-- Always test in DRY_RUN mode first (default)
-- Never run without verifying joint limits, home pose, and camera feeds
+Coordinates are absolute policy joint targets in radians. The driver reports
+arm degrees and gripper percentage points; joint_coordinates.py owns that
+conversion and rejects a different cached calibration. Joint limits, per-step
+position deltas, velocity, camera freshness and inference timing are checked.
+The first action is bounded relative to measured state. Repeated consecutive
+control overruns stop physical execution.
 
-REQUIRED HARDWARE:
-- SO-101 follower arm (or compatible robot with LeRobot interface)
-- Two cameras: main_cam and wrist_cam (matching training observation keys)
-- Physical E-stop button accessible to operator
+Modes:
+- dry_run logs policy predictions without executing them. Controller startup
+  and checks can still enable torque or prepare the gripper.
+- scaled multiplies the target increment by action_scale, with final bounds.
+- full executes bounded targets without the additional scale.
 
-REQUIRED CONFIG KEYS (see configs/example.yaml):
-- robot.type, robot.port, robot.id
-- robot.home_pose (list of 6 joint positions in radians)
-- robot.joint_limits (list of (min, max) tuples for 6 joints, radians)
-- robot.max_joint_velocity (list of 6 max velocities, rad/s)
-- robot.gripper_range (open, close in raw command units)
-- robot.action_space (joint_position), robot.action_units (rad)
-- control_hz (must match training fps, typically 10)
-- cameras (list of dicts with name, type, index/serial, width, height, fps)
-- policy.path (checkpoint directory)
-- policy.device (cuda/cpu)
-- safety.workspace_bounds, safety.max_action_delta, safety.inference_timeout_s,
-  safety.camera_stale_timeout_s, safety.estop_key
-- episode.max_steps, episode.num_episodes
-- logging.dir, logging.save_video, logging.save_parquet
-- mode (dry_run|scaled|full)
+Physical modes require --i-understand-risk and interactive CONFIRM. Space is
+a software stop: the emergency action holds the pose and opens the gripper;
+it does not cut motor power. DISPLAY must address the operator's X session.
+This controller's cleanup differs from auto-real collection, which explicitly
+releases torque at the end of each transfer/reset cycle and on errors.
 
-STARTUP SEQUENCE:
-1. Parse args, load config, validate all required keys present
-2. Print safety banner with mode, action_scale, control_hz, robot type, cameras
-3. If mode is scaled/full: require --i-understand-risk and interactive CONFIRM prompt
-4. Load policy + normalization stats; verify action dim, observation keys, shapes
-5. Connect to robot; read initial joint state; verify within tolerance of home_pose
-6. Open gripper; verify
-7. Connect cameras; grab one frame each; verify non-black, correct shape/dtype
-8. Run one dummy inference (with timeout); log latency; do not execute
-9. If --check-only: exit 0
-10. Start keyboard E-stop listener
-11. Enter control loop
+Examples (choose the config supplied by the current branch):
+    ./.venv/bin/python control_robot.py --config configs/my_robot.yaml --mode dry_run --max-steps 40
+    DISPLAY=:2 ./.venv/bin/python control_robot.py --config configs/my_robot.yaml --mode scaled --action-scale 0.2 --max-steps 20 --i-understand-risk
 
-USAGE:
-    # Dry run (default, safe - logs actions but does not send to robot)
-    python control_robot.py --config configs/example.yaml --mode dry_run
-
-    # Scaled execution (reduced speed, requires confirmation)
-    python control_robot.py --config configs/example.yaml --mode scaled --action-scale 0.3 --i-understand-risk
-
-    # Full execution (full speed, requires confirmation)
-    python control_robot.py --config configs/example.yaml --mode full --i-understand-risk
-
-    # Offline validation with recorded observations
-    python control_robot.py --config configs/example.yaml --mode dry_run --replay-obs /path/to/dataset
-
-    # Startup checks only
-    python control_robot.py --config configs/example.yaml --check-only
-
-E-STOP:
-- Press the key specified in safety.estop_key (default: space) at any time
-- Software E-stop triggers: hold current pose, open gripper, log, exit cleanly
-- Physical E-stop must be wired separately and tested before running
+--max-steps counts control steps, not completed tasks. Weights, logs, datasets,
+VLM cache and this physical arm's calibration are local files outside Git.
 """
 
 import argparse
