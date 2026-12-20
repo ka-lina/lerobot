@@ -1,5 +1,7 @@
 # SO-101 in MuJoCo: expert trajectories, dataset generation, and SmolVLA fine-tuning
 
+Model weights: https://disk.yandex.ru/d/W590ufq2Ymjnzg 
+
 Для реальной руки SO-101: [установка, камеры и различия веток](instructions/robot-runtime-setup.md).
 Ветки `act`, `smolvla` и `auto-real` содержат отдельные сценарии запуска.
 ACT: [исправления координат, home и команды запуска](instructions/act-runtime.md).
