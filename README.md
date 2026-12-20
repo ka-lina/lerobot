@@ -2,6 +2,7 @@
 
 Для реальной руки SO-101: [установка, камеры и различия веток](instructions/robot-runtime-setup.md).
 Ветки `act`, `smolvla` и `auto-real` содержат отдельные сценарии запуска.
+Для двух новых моделей real44: [что изменено, где взять веса и как запускать](instructions/real44-model-comparison.md).
 
 This repo is a personal workspace for training a LeRobot SO-101 follower in
 simulation instead of (only) on real hardware. A ManiSkill/SAPIEN tabletop
