@@ -1,0 +1,114 @@
+# 89-episode Isaac course checkpoint. Policy adapter is required: dataset units are not radians.
+action_scale: 0.2
+camera_preprocess:
+  aspect_strategy: crop_then_resize
+  calibration_path: null
+  crop_h: 720
+  crop_w: 960
+  crop_x0: 0
+  crop_y0: 0
+  imagenet_mean:
+  - 0.485
+  - 0.456
+  - 0.406
+  imagenet_std:
+  - 0.229
+  - 0.224
+  - 0.225
+  preserve_aspect: true
+  resize_interpolation: INTER_AREA
+  source_height: 720
+  source_width: 1280
+  target_color_order: RGB
+  target_height: 256
+  target_value_range: float32_0_1
+  target_width: 256
+  undistort: none
+cameras:
+- backend: 200
+  calibration_file: null
+  fps: 20
+  height: 448
+  index: 0
+  name: front
+  type: opencv
+  width: 800
+- backend: 200
+  calibration_file: null
+  fps: 20
+  height: 480
+  index: 2
+  name: left_wrist
+  type: opencv
+  width: 640
+control_hz: 10
+episode:
+  max_steps: 100
+  num_episodes: 1
+logging:
+  dir: logs/smolvla_89ep_010000
+  save_parquet: true
+  save_video: true
+mode: dry_run
+policy:
+  device: cuda
+  path: ../multimodal-vla-course/so101-pick-place/runs/smolvla-89ep-20261221-022229/checkpoints/010000/pretrained_model
+  vlm_path: ../multimodal-vla-course/so101-pick-place/data/vlm
+  dataset_meta_path: ../multimodal-vla-course/so101-pick-place/runs/lerobot-demos-three-parts/meta/info.json
+  coordinate_adapter: outputs/smolvla_89ep_010000/deployment/policy_adapter.json
+  n_action_steps: 10
+robot:
+  action_space: joint_position
+  action_units: rad
+  calibration_dir: null
+  coordinate_profile: outputs/real44_trimmed_smolvla_base_aug_v2/deployment/so101_real_coordinate_profile.json
+  gripper_policy_range:
+  - 0.8
+  - -0.02
+  gripper_range:
+  - 40.04046467640555
+  - 3.4859924870570294
+  home_pose:
+  - 0.0752
+  - -1.7752
+  - 1.4177
+  - 1.2167
+  - 0.1488
+  - 0.8
+  id: so101
+  joint_limits:
+  - - -2.9804270398176613
+    - 3.299572960182339
+  - - -1.9731487807385488
+    - 0.5268512192614512
+  - - -0.7255502417961903
+    - 2.91444975820381
+  - - -3.2926683609436798
+    - 2.9873316390563205
+  - - -3.1407671776931845
+    - 3.1392328223068158
+  - - -0.09819874472759305
+    - 0.8
+  max_joint_velocity:
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 20.0
+  port: /dev/ttyACM0
+  type: so101_follower
+safety:
+  camera_stale_timeout_s: 0.5
+  estop_key: space
+  home_pose_tolerance: 0.087
+  inference_timeout_s: 1.0
+  max_action_delta:
+  - 0.05
+  - 0.05
+  - 0.05
+  - 0.05
+  - 0.05
+  - 2.0
+  max_loop_overruns: 5
+task_string: Pick up the blue cube and place it on the red target panel.

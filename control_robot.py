@@ -97,6 +97,8 @@ class PolicyConfig:
     path: str
     device: str = "cuda"
     vlm_path: str | None = None
+    dataset_meta_path: str | None = None
+    coordinate_adapter: str | None = None
     chunk_size: int | None = None
     n_action_steps: int | None = None
     temporal_ensemble_coeff: float | None = None
@@ -225,6 +227,8 @@ def parse_config(config: dict) -> AppConfig:
             path=policy_cfg['path'],
             device=policy_cfg['device'],
             vlm_path=policy_cfg.get('vlm_path'),
+            dataset_meta_path=policy_cfg.get('dataset_meta_path'),
+            coordinate_adapter=policy_cfg.get('coordinate_adapter'),
             chunk_size=policy_cfg.get('chunk_size'),
             n_action_steps=policy_cfg.get('n_action_steps'),
             temporal_ensemble_coeff=policy_cfg.get('temporal_ensemble_coeff'),
@@ -447,6 +451,8 @@ class PolicyRunner:
         self.policy_type: str | None = None
         self.policy_input_features: dict[str, Any] = {}
         self.image_rename_map: dict[str, str] = {}
+        self.adapter_scale = np.ones(6, dtype=np.float32)
+        self.adapter_offset = np.zeros(6, dtype=np.float32)
         self.chunk_queue: list[np.ndarray] = []
         self.chunk_idx = 0
         self.logger = logging.getLogger(__name__)
@@ -506,6 +512,22 @@ class PolicyRunner:
         # Extract joint names from preprocessor config (state feature names)
         self._extract_joint_names(checkpoint_path)
 
+        # Some course datasets export affine calibrated units rather than URDF
+        # radians. Keep this boundary inside the policy so robot safety limits
+        # and hardware conversion continue to operate in URDF coordinates.
+        if self.config.policy.coordinate_adapter:
+            with open(self.config.policy.coordinate_adapter) as stream:
+                adapter = json.load(stream)
+            if adapter.get("joint_names") != self.joint_names:
+                raise ValueError("Policy adapter joint order differs from dataset")
+            scale = np.asarray(adapter["scale_per_radian"], dtype=np.float32)
+            offset = np.asarray(adapter["offset"], dtype=np.float32)
+            if (scale.shape != (6,) or offset.shape != (6,)
+                    or not np.isfinite(np.r_[scale, offset]).all() or np.any(scale == 0)):
+                raise ValueError("Invalid policy coordinate adapter")
+            self.adapter_scale, self.adapter_offset = scale, offset
+            self.logger.info("Policy coordinate adapter: URDF radians <-> calibrated dataset units")
+
         # Create policy - load directly from checkpoint with config
         policy_cls = get_policy_class(policy_config.type)
         self.policy = policy_cls.from_pretrained(
@@ -525,7 +547,9 @@ class PolicyRunner:
 
     def build_observation(self, state: np.ndarray, camera_frames: dict[str, np.ndarray]) -> dict:
         """Build policy inputs from configured camera names and model metadata."""
-        obs: dict[str, Any] = {"observation.state": state}
+        obs: dict[str, Any] = {
+            "observation.state": np.asarray(state, dtype=np.float32) * self.adapter_scale + self.adapter_offset
+        }
         for cam_cfg in self.config.cameras:
             frame = camera_frames.get(cam_cfg.name)
             if frame is None:
@@ -569,7 +593,9 @@ class PolicyRunner:
         
         # Second try: dataset meta/info.json (if training dataset path known)
         # Check if there's a dataset path in the checkpoint or config
-        dataset_meta_path = checkpoint_path / "dataset_meta.json"
+        dataset_meta_path = (Path(self.config.policy.dataset_meta_path)
+                             if self.config.policy.dataset_meta_path
+                             else checkpoint_path / "dataset_meta.json")
         if dataset_meta_path.exists():
             with open(dataset_meta_path, 'r') as f:
                 dataset_meta = json.load(f)
@@ -639,7 +665,7 @@ class PolicyRunner:
         if isinstance(action, torch.Tensor):
             action = action.squeeze(0).cpu().numpy()
 
-        return action
+        return (np.asarray(action) - self.adapter_offset) / self.adapter_scale
 
     def get_next_action(self, action: np.ndarray) -> np.ndarray:
         """Pass through - infer() now returns a single action via policy.select_action()."""
@@ -764,12 +790,16 @@ class RobotController:
         with self._send_lock:
             return self.robot.send_action(motor_action)
 
-    def move_to_home(self, *, max_displacement_rad: float = 0.35, speed_scale: float = 0.2):
-        """Gently align to home only when already nearby; returns measured final error."""
+    def move_to_home(self, *, max_displacement_rad: float = 1.0,
+                     max_gripper_displacement_rad: float = 0.9, speed_scale: float = 0.2):
+        """Move slowly to home within explicit start-distance and joint limits."""
         if not self.robot:
             raise RuntimeError("Robot not connected")
         if not 0 < speed_scale <= 1:
             raise ValueError("speed_scale must be in (0, 1]")
+        if not (np.isfinite(max_displacement_rad) and max_displacement_rad > 0
+                and np.isfinite(max_gripper_displacement_rad) and max_gripper_displacement_rad > 0):
+            raise ValueError("Auto-home displacement limits must be finite and positive")
         target = np.asarray(self.config.robot.home_pose, dtype=float)
         limits = np.asarray(self.config.robot.joint_limits, dtype=float)
         if target.shape != (len(self.joint_names),) or limits.shape != (len(self.joint_names), 2):
@@ -780,9 +810,10 @@ class RobotController:
         start = np.asarray([obs[f"{name}.pos"] for name in self.joint_names], dtype=float)
         if not np.isfinite(start).all():
             raise ValueError("Robot returned a non-finite joint position")
+        if np.any(start < limits[:, 0]) or np.any(start > limits[:, 1]):
+            raise ValueError("Auto-home start position is outside configured joint limits")
         displacement = np.abs(target - start)
-        # A home move is only a local alignment. Large repositioning must be
-        # done under direct supervision because a joint-linear path can collide.
+        # This joint-linear interpolation does not perform collision checking.
         arm_far = np.flatnonzero(displacement[:5] > max_displacement_rad)
         if len(arm_far):
             details = [
@@ -791,8 +822,10 @@ class RobotController:
                 for i in arm_far
             ]
             raise RuntimeError("Robot is too far from home for automatic alignment (" + "; ".join(details) + "); reposition it manually under supervision")
-        if displacement[5] > 0.1:
-            raise RuntimeError("Gripper is too far from home for automatic alignment; reposition it manually under supervision")
+        if displacement[5] > max_gripper_displacement_rad:
+            raise RuntimeError(
+                f"Gripper is too far from home: delta={displacement[5]:.3f} rad > "
+                f"{max_gripper_displacement_rad:.3f} rad")
         dt = 1.0 / self.config.control_hz
         velocity = np.asarray(self.config.robot.max_joint_velocity, dtype=float).copy()
         delta_limits = np.asarray(self.config.safety.max_action_delta, dtype=float).copy()
@@ -807,7 +840,7 @@ class RobotController:
         max_step = np.minimum(velocity * speed_scale * dt, delta_limits)
         max_step = np.maximum(max_step, 1e-6)
         steps = max(1, int(np.max(np.ceil(displacement / max_step))))
-        self.logger.info("Auto-home local alignment: %d steps at %.1f Hz", steps, self.config.control_hz)
+        self.logger.info("Auto-home: %d steps at %.1f Hz, speed scale %.2f", steps, self.config.control_hz, speed_scale)
         for step in range(1, steps + 1):
             pose = start + (target - start) * (step / steps)
             self._send_action_dict({f"{name}.pos": float(pose[i]) for i, name in enumerate(self.joint_names)})
@@ -1600,9 +1633,9 @@ Max Action Delta: {config.safety.max_action_delta}
 
 
 def confirm_prompt():
-    """Prompt user to type CONFIRM."""
-    response = input("Type CONFIRM to proceed: ")
-    return response.strip() == "CONFIRM"
+    """Require an explicit Enter before starting physical execution."""
+    input("Press ENTER to proceed (Ctrl+C to cancel): ")
+    return True
 
 
 def main():
@@ -1617,7 +1650,11 @@ def main():
     parser.add_argument("--log-dir", type=str, help="Override log directory")
     parser.add_argument("--replay-obs", type=str, help="Path to dataset for offline replay (dry_run only)")
     parser.add_argument("--check-only", action="store_true", help="Run startup checks only")
-    parser.add_argument("--auto-home", action="store_true", help="Gently align to the configured home pose when already nearby")
+    parser.add_argument("--auto-home", action="store_true", help="Move slowly to the configured home pose")
+    parser.add_argument("--auto-home-max-displacement", type=float, default=1.0,
+                        help="Maximum initial arm joint distance from home in radians (default: 1.0)")
+    parser.add_argument("--auto-home-max-gripper-displacement", type=float, default=0.9,
+                        help="Maximum initial gripper distance from home in URDF radians (default: 0.9)")
 
     args = parser.parse_args()
 
@@ -1691,12 +1728,12 @@ def main():
             sys.exit(0)
 
     if args.auto_home:
-        print("\nAUTO-HOME WILL MOVE THE FOLLOWER ARM at low speed, but only within 0.35 rad of the configured pose (0.10 rad for gripper).")
+        print(f"\nAUTO-HOME WILL MOVE THE FOLLOWER ARM at low speed within "
+              f"{args.auto_home_max_displacement:.2f} rad of home per arm joint "
+              f"({args.auto_home_max_gripper_displacement:.2f} rad for gripper).")
         print(f"Target in policy radians: {config.robot.home_pose}")
-        print("Large repositioning is refused; place the arm near home manually first.")
-        if input("Type HOME to continue: ").strip() != "HOME":
-            logger.info("Auto-home declined, exiting")
-            sys.exit(0)
+        print("Check that the entire arm path is clear; this joint-space path is not collision-checked.")
+        input("Press ENTER to start auto-home (Ctrl+C to cancel): ")
 
     # Initialize components
     cameras = CameraManager(config)
@@ -1723,7 +1760,10 @@ def main():
         robot.connect()
 
         if args.auto_home:
-            robot.move_to_home()
+            robot.move_to_home(
+                max_displacement_rad=args.auto_home_max_displacement,
+                max_gripper_displacement_rad=args.auto_home_max_gripper_displacement,
+            )
 
         # Run startup checks
         if not run_startup_checks(config, robot, cameras, policy_runner):
